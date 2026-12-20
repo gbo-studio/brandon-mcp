@@ -47,21 +47,14 @@ Works on staging URLs, production domains (`https://yoursite.com`), or local dev
 
 ## Real Proof: Before vs. After
 
-### Flagship case (`04-flagship`, Haldor, v1.2)
+### FitFlow (single-prompt landing page, 1 audit loop)
 
-| Before (`4.70` FIX) | After (`7.00` PASS, `+2.30`) |
+| Before (`2.56` FIX) | After (`4.37`, `+1.81` &middot; `0/9` gates failed) |
 | --- | --- |
-| ![Haldor Before (4.70 FIX)](https://raw.githubusercontent.com/gbo-studio/brandon-mcp/main/docs/haldor-before.jpg) | ![Haldor After (7.00 PASS)](https://raw.githubusercontent.com/gbo-studio/brandon-mcp/main/docs/haldor-after.jpg) |
-| Failed gates (`hscroll` overflow at 390px, `href="#"` placeholders), brand violations, inline SVG mockup, and below-the-fold type/accent overload | `0` failed gates, `0` critical brand violations, `0` overloaded below-the-fold bands, `0` repeated AI split-headers, `1` unified primary CTA color |
+| ![FitFlow Before (2.56 FIX)](https://raw.githubusercontent.com/gbo-studio/brandon-mcp/main/docs/fitflow-before.jpg) | ![FitFlow After (4.37, 0/9 gates failed)](https://raw.githubusercontent.com/gbo-studio/brandon-mcp/main/docs/fitflow-after.jpg) |
+| Neon ambient background/logo/CTA glows, eyebrow &amp; nav pill chrome, fake CSS download buttons, vague AI copy, weak contrast, and crude inline SVG mockup | Flat architectural dark canvas, official App Store &amp; Google Play badges, concrete copy, clean typography hierarchy, precision device frame, and `0/9` failed launch gates *(honest ceiling: authentic editorial photography needed for `7+`)* |
 
-### 4-case proof summary
-
-| Case | Before | After | Delta |
-| --- | --- | --- | --- |
-| `01-saas` | `4.70` FIX | `6.74` PASS | `+2.04` |
-| `02-devtool` | `5.26` FIX | `6.97` PASS | `+1.71` |
-| `03-agency` | `4.05` FIX | `6.99` PASS | `+2.94` |
-| `04-flagship` (Haldor, v1.2) | `4.70` FIX | `7.00` PASS | `+2.30` |
+See the interactive step-by-step audit loop live on [getbrandon.io](https://getbrandon.io/#proof).
 
 ### Blind calibration benchmark (30 sites, 5 models)
 
