@@ -1,0 +1,53 @@
+name: Brandon PR Gate
+
+on:
+  pull_request:
+    branches: [main]
+
+jobs:
+  brandon-acceptance:
+    runs-on: ubuntu-latest
+    env:
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies and build
+        run: |
+          npm ci
+          npm run build
+
+      - name: Start local preview server
+        run: |
+          npx serve -s dist -l 4173 &
+          npx wait-on http://localhost:4173
+
+      - name: Run deterministic Launch Gates (zero API key)
+        run: |
+          npx -y getbrandon gates http://localhost:4173 \
+            --widths=1440,390 \
+            --region=eu \
+            --json
+
+      - name: Run calibrated Brandon Acceptance Audit (BYOK OpenRouter)
+        if: env.OPENROUTER_API_KEY != ''
+        run: |
+          npx -y getbrandon audit http://localhost:4173 \
+            --threshold=6.46 \
+            --max-blockers=5 \
+            --keep-evidence=./brandon-evidence \
+            --json > brandon-audit.json
+
+      - name: Upload audit evidence on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: brandon-evidence
+          path: |
+            brandon-evidence
+            brandon-audit.json
+          if-no-files-found: ignore

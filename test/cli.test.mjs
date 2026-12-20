@@ -1,0 +1,188 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { FIXTURE_BRAND_RULES, startFixtureServer } from './fixtures.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const BIN_PATH = path.resolve(__dirname, '../bin/brandon-mcp.mjs');
+
+function runBin(args, { env = process.env } = {}) {
+  return new Promise((resolve) => {
+    execFile(
+      process.execPath,
+      [BIN_PATH, ...args],
+      { env, timeout: 90000, maxBuffer: 10 * 1024 * 1024 },
+      (error, stdout, stderr) => {
+        const code = error ? (typeof error.code === 'number' ? error.code : 2) : 0;
+        resolve({ code, stdout, stderr });
+      }
+    );
+  });
+}
+
+test('CLI exit codes & JSON contract for init-rules, gates, and audit --dry-run', async () => {
+  const fixture = await startFixtureServer();
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'brandon-cli-e2e-'));
+
+  try {
+    // 1. init-rules exit 0, duplicate without --overwrite exit 2
+    const homeDir = os.homedir();
+    const macUsersPrefix = path.posix.join('/', 'Users', '');
+    const initOk = await runBin(['init-rules', `--dir=${workDir}`, '--json']);
+    assert.equal(initOk.code, 0, initOk.stderr);
+    assert.equal(initOk.stdout.includes(homeDir), false, 'init-rules JSON must not leak home dir');
+    assert.equal(initOk.stdout.includes(macUsersPrefix), false, 'init-rules JSON must not leak host home prefix');
+    const initData = JSON.parse(initOk.stdout);
+    assert.equal(initData.created, true);
+
+    const initDup = await runBin(['init-rules', `--dir=${workDir}`]);
+    assert.equal(initDup.code, 2);
+
+    fs.writeFileSync(path.join(workDir, 'brandon.md'), FIXTURE_BRAND_RULES, 'utf8');
+
+    // 2. gates PASS => exit 0
+    const gatesPass = await runBin(['gates', fixture.passUrl, '--widths=1440,390', '--json']);
+    assert.equal(gatesPass.code, 0, gatesPass.stderr);
+    const gatesPassJson = JSON.parse(gatesPass.stdout);
+    assert.equal(gatesPassJson.verdict, 'PASS');
+
+    // 3. gates FIX => exit 1
+    const gatesFail = await runBin(['gates', fixture.brokenUrl, '--widths=1440,390', '--json']);
+    assert.equal(gatesFail.code, 1, gatesFail.stderr);
+    const gatesFailJson = JSON.parse(gatesFail.stdout);
+    assert.equal(gatesFailJson.verdict, 'FIX');
+    assert.ok(gatesFailJson.gates_failed.length >= 3);
+
+    // 4. audit --dry-run --ensemble PASS => exit 0, 3 models averaged
+    const auditPass = await runBin([
+      'audit',
+      fixture.passUrl,
+      `--cwd=${workDir}`,
+      '--ensemble',
+      '--dry-run',
+      '--json',
+    ]);
+    assert.equal(auditPass.code, 0, auditPass.stderr);
+    const auditPassJson = JSON.parse(auditPass.stdout);
+    assert.equal(auditPassJson.verdict, 'PASS');
+    assert.equal(auditPassJson.usage.models.length, 3);
+    assert.equal(auditPassJson.rules_applied.active, true);
+    assert.equal(auditPassJson.rules_applied.path, 'brandon.md');
+    assert.equal(auditPass.stdout.includes(homeDir), false, 'CLI audit JSON must not leak home dir');
+    assert.equal(auditPass.stdout.includes(macUsersPrefix), false, 'CLI audit JSON must not leak host home prefix');
+
+    // 5. audit --dry-run on broken page with --max-blockers=3 => exit 1 and strictly capped <= 3
+    const auditFail = await runBin([
+      'audit',
+      fixture.brokenUrl,
+      `--cwd=${workDir}`,
+      '--max-blockers=3',
+      '--dry-run',
+      '--json',
+    ]);
+    assert.equal(auditFail.code, 1, auditFail.stderr);
+    const auditFailJson = JSON.parse(auditFail.stdout);
+    assert.equal(auditFailJson.verdict, 'FIX');
+    assert.ok(auditFailJson.blockers.length >= 1 && auditFailJson.blockers.length <= 3);
+
+    // 6. audit without OPENROUTER_API_KEY and without --dry-run => exit 2
+    const auditNoKey = await runBin(['audit', fixture.passUrl], {
+      env: { ...process.env, OPENROUTER_API_KEY: '' },
+    });
+    assert.equal(auditNoKey.code, 2);
+    assert.match(auditNoKey.stderr, /OPENROUTER_API_KEY/);
+  } finally {
+    await fixture.close();
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('CLI install wires MCP safely across providers and init aliases init-rules', async () => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'brandon-install-e2e-'));
+  const homeDir = os.homedir();
+  const macUsersPrefix = path.posix.join('/', 'Users', '');
+
+  try {
+    // Seed existing Cursor & VS Code configs with another server + an existing DESIGN.md
+    fs.mkdirSync(path.join(workDir, '.cursor'), { recursive: true });
+    fs.mkdirSync(path.join(workDir, '.vscode'), { recursive: true });
+    fs.writeFileSync(
+      path.join(workDir, '.cursor', 'mcp.json'),
+      JSON.stringify({ mcpServers: { existing: { command: 'node', args: ['a.js'] } } }, null, 2),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(workDir, '.vscode', 'mcp.json'),
+      '// jsonc comment should not be overwritten\n{ "servers": {} }\n',
+      'utf8'
+    );
+    fs.writeFileSync(path.join(workDir, 'DESIGN.md'), '# Design Contract\n', 'utf8');
+
+    // 1. Auto-detect install with --dry-run leaves disk untouched
+    const dryRun = await runBin(['install', `--dir=${workDir}`, '--dry-run', '--json']);
+    assert.equal(dryRun.code, 0, dryRun.stderr);
+    const dryJson = JSON.parse(dryRun.stdout);
+    assert.equal(dryJson.dry_run, true);
+    assert.deepEqual(dryJson.providers, ['claude', 'cursor', 'copilot']);
+    assert.equal(dryJson.rules_detected, 'DESIGN.md');
+    assert.equal(fs.existsSync(path.join(workDir, '.mcp.json')), false);
+
+    // 2. Real install creates .mcp.json, merges .cursor/mcp.json preserving existing server, skips invalid JSONC .vscode/mcp.json
+    const first = await runBin(['install', `--dir=${workDir}`, '--json']);
+    assert.equal(first.code, 0, first.stderr);
+    assert.equal(first.stdout.includes(homeDir), false, 'install JSON must not leak home dir');
+    assert.equal(first.stdout.includes(macUsersPrefix), false, 'install JSON must not leak host home prefix');
+    const firstJson = JSON.parse(first.stdout);
+    assert.equal(firstJson.package, 'getbrandon');
+
+    const byProvider = Object.fromEntries(firstJson.results.map((r) => [r.provider, r]));
+    assert.equal(byProvider.claude.status, 'created');
+    assert.equal(byProvider.cursor.status, 'merged');
+    assert.equal(byProvider.copilot.status, 'skipped');
+
+    const claudeCfg = JSON.parse(fs.readFileSync(path.join(workDir, '.mcp.json'), 'utf8'));
+    assert.deepEqual(claudeCfg.mcpServers.brandon.args, ['-y', 'getbrandon']);
+
+    const cursorCfg = JSON.parse(fs.readFileSync(path.join(workDir, '.cursor', 'mcp.json'), 'utf8'));
+    assert.ok(cursorCfg.mcpServers.existing, 'existing Cursor MCP server must be preserved');
+    assert.deepEqual(cursorCfg.mcpServers.brandon.args, ['-y', 'getbrandon']);
+
+    // 3. Re-running is idempotent unless --force is passed
+    const second = await runBin(['install', `--dir=${workDir}`, '--providers=claude,codex', '--json']);
+    assert.equal(second.code, 0, second.stderr);
+    const secondByProvider = Object.fromEntries(JSON.parse(second.stdout).results.map((r) => [r.provider, r]));
+    assert.equal(secondByProvider.claude.status, 'unchanged');
+    assert.equal(secondByProvider.codex.status, 'created');
+    const codexToml = fs.readFileSync(path.join(workDir, '.codex', 'config.toml'), 'utf8');
+    assert.match(codexToml, /\[mcp_servers\.brandon\]/);
+    assert.match(codexToml, /args = \["-y", "getbrandon"\]/);
+
+    const forced = await runBin(['install', `--dir=${workDir}`, '--providers=claude,codex', '--force', '--json']);
+    assert.equal(forced.code, 0, forced.stderr);
+    const forcedByProvider = Object.fromEntries(JSON.parse(forced.stdout).results.map((r) => [r.provider, r]));
+    assert.equal(forcedByProvider.claude.status, 'updated');
+    assert.equal(forcedByProvider.codex.status, 'updated');
+
+    // 4. Unknown provider returns exit 2
+    const badProvider = await runBin(['install', `--dir=${workDir}`, '--providers=nope']);
+    assert.equal(badProvider.code, 2);
+    assert.match(badProvider.stderr, /Unknown provider/);
+
+    // 5. `init` works as clean alias for `init-rules`
+    const initDir = fs.mkdtempSync(path.join(os.tmpdir(), 'brandon-init-alias-'));
+    try {
+      const initAlias = await runBin(['init', `--dir=${initDir}`, '--json']);
+      assert.equal(initAlias.code, 0, initAlias.stderr);
+      assert.equal(JSON.parse(initAlias.stdout).created, true);
+      assert.equal(fs.existsSync(path.join(initDir, 'brandon.md')), true);
+    } finally {
+      fs.rmSync(initDir, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});

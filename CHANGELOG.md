@@ -1,0 +1,55 @@
+# Changelog
+
+All notable changes to `getbrandon` are documented in this file.
+
+## [0.4.0] — 2026-12-20 (Public Beta)
+
+First official public npm release of `getbrandon` (Public Beta), incorporating all pre-release calibration, Anti-Slop 2026, `DESIGN.md`, and scanner-precision milestones below.
+
+### Added
+- **Capture integrity telemetry (`capture_status`, `capture_issues`):** Detects HTTP `401`/`403`/`429`/`5xx` responses, bot-protection/WAF interstitials (Cloudflare, Akamai, PerimeterX, DataDome), and large blocking EU/GDPR cookie/consent overlays (including Usercentrics Shadow DOM roots). Surfaces `capture_status` (`ok` | `obscured` | `blocked`) and explicit `warnings` in both `brandon_gates` and `brandon_audit` CLI/JSON outputs instead of silently grading blocked or obscured captures.
+
+### Fixed
+- **Sticky-header / cross-layer `rule` false positives:** `collisionSweep` now checks stacking layers (`layerOf`) and rule occlusion (`occluded(R.el)`) so scrolling section hairlines and borders passing behind an opaque sticky navbar or card never trigger false `rule` collisions while preserving genuine cropped-heading occlusion checks.
+- **SplitText / tight-display `overlap` false positives:** Vertically stacked per-line `<span>` elements inside the same heading or text block with tight display leading (`line-height ~1.0`) now compare ink-trimmed vertical boxes instead of flagging synthetic Range ascent/descent box overlap.
+- **CSS-module marquee / logo-strip `hscroll` false positives:** Structural marquee detection now recognizes hashed CSS-module horizontal logo strips and animated marquees inside non-root viewport-bounded clipping masks without relaxing root `overflow-x: clip` layout overflow checks.
+- **Closed `<details>` / `content-visibility: hidden` false collisions:** `perceivable()` now ignores non-`<summary>` descendants of closed `<details>` elements and `content-visibility: hidden` subtrees, preventing Chromium's UA shadow-slot layout boxes from colliding with following sections.
+
+---
+
+### Pre-release internal milestones (prior to `0.4.0` public npm launch)
+
+## [1.3.1-internal] — 2026-12-20
+
+### Added
+- **`npx getbrandon install`:** Zero-dependency interactive-free installer that safely wires Brandon MCP into Claude Code (`.mcp.json`), Cursor (`.cursor/mcp.json`), GitHub Copilot (`.vscode/mcp.json`), and Codex (`.codex/config.toml`), preserving existing servers and skipping non-strict JSONC files safely.
+- **`npx getbrandon init`:** Short alias for `init-rules` to scaffold a starter `brandon.md` design contract.
+- **Published package name `getbrandon`:** Exposes both `getbrandon` and `brandon-mcp` binaries from a single zero-dependency package.
+- **Fake-craft cap & JSON resilience:** Caps procedural/stock pastiche below award tiers and repairs truncated or slipped vision model JSON payloads automatically.
+- **Native `DESIGN.md` + `## Intentional Exceptions` support:** Reads `./brandon.md`, `./.brandon/rules.md`, or `./DESIGN.md` (32,000-char smart-prioritized budget, `ALLOW:` / `EXCEPTION:` carve-outs, viewport and `Only for:` page-type scoping).
+- **npm Provenance release workflow:** Automated OIDC Trusted Publishing via GitHub Actions.
+
+### Changed
+- Improved contrast and fixed-header collision checks in headless Chrome launch gates (`audit.mjs`) to skip faded/hidden ancestors and catch end-of-scroll cropped headings.
+- Deduplicated identical scroll frames per viewport to reduce BYOK vision audit cost to `~$0.05–$0.10` per full page.
+
+## [1.3.0] — 2026-12-17
+
+### Added
+- Band-first calibrated vision scoring removing score anchoring and countering LLM self-preference bias.
+- Additive jury band (`tier`) and craft cap metadata in `brandon_audit` output.
+- Deterministic layout collision gate (`collision`) with concrete CSS fix guidance.
+
+## [1.2.0] — 2026-12-16
+
+### Added
+- Anti-Slop 2026 deterministic telemetry above and below the fold (type-scale bloat, micro type steps, repeated split headers, CTA accent proliferation, inline SVG mockups, decorative UI emojis).
+- Strict `<= 5` prioritized blocker cap (`gates -> brand_rules -> visual defects`) with automatic deduplication against gate failures.
+- Bundled 4-case Before/After proof including flagship Haldor case (`4.70 -> 7.00 PASS`).
+
+## [1.0.0] — 2026-12-12
+
+### Added
+- Initial zero-dependency Node 22+ MCP stdio server (`2024-11-05` & `2025-03-26`) and CLI PR gate.
+- Three core tools: `brandon_gates`, `brandon_audit`, `brandon_init_rules`.
+- Blind 30-site, 5-model calibration benchmark (`150/150` separation, `1.000 ROC-AUC`).

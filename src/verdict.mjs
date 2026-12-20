@@ -1,0 +1,447 @@
+import { DEFAULT_MAX_BLOCKERS, DEFAULT_THRESHOLD } from './constants.mjs';
+import { formatPublicPath } from './paths.mjs';
+import {
+  EFFECT_CHECKS_CATALOG,
+  computeWeightedPillarScore,
+  deriveJuryBand,
+  deriveScoreTier,
+  normalizeSeverity,
+} from './prompts.mjs';
+
+const SEVERITY_RANK = { critical: 0, major: 1, minor: 2 };
+const STATUS_WORST_RANK = { fail: 0, weak: 1, pass: 2, na_still: 3 };
+
+const GATE_FIX_MAP = {
+  collision:
+    'Fix the overlapping, clipped or rule-crossing text at its root: give stacked values their own line boxes (no negative margins or absolute stacking over live text), let fixed-width cards grow or wrap (min-width: 0, overflow-wrap: anywhere, fluid widths), keep at least 2px clearance between text and borders, rules or guide lines, and never let a fixed or sticky header crop pinned stage content (offset the pinned stage by the header height, e.g. top: var(--nav-h) or padding-top: var(--nav-h), or hide the header while the stage is pinned).',
+  hscroll:
+    'Find the element exceeding viewport width and fix the root flex, grid, or media overflow (add min-width: 0 on flex/grid children, use flex-wrap: wrap or responsive grid tracks at mobile widths, and replace fixed pixel widths or 100vw with max-width: 100%). Do not mask broken layout overflow with root overflow-x: clip or overflow-x: hidden.',
+  exception:
+    'Fix the uncaught runtime JavaScript error in the failing component or script before rendering the page.',
+  contrast:
+    'Increase foreground/background color contrast to meet WCAG AA (at least 4.5:1 for normal text, 3:1 for large text >= 18.67px bold or >= 24px).',
+  images:
+    'Fix broken image URLs, missing static assets, or invalid src/srcset paths so every <img> resolves with HTTP 200 and naturalWidth > 0.',
+  alt:
+    'Add a descriptive alt attribute to informative <img> elements, or alt="" on purely decorative images.',
+  wordjoin:
+    'Insert a real text space between adjacent inline spans/elements inside headings or interactive labels so screen readers do not concatenate words.',
+  unfinished:
+    'Replace all placeholder Lorem ipsum, TODO markers, leaked template placeholders ({{...}}, [PLACEHOLDER], [object Object], undefined/NaN), and href="#" links with real copy and valid destinations (or <button type="button"> for non-navigation actions).',
+  blank:
+    'Ensure the main document renders visible copy or media immediately without waiting for blocked client scripts.',
+  reveal:
+    'Make [data-reveal] elements reveal reliably on scroll and ensure fallback CSS keeps them visible when scroll triggers do not fire.',
+  fonts:
+    'Fix the @font-face file path, CORS/MIME headers, or font-family name so declared webfonts load cleanly without silent fallback.',
+  'reduced-motion':
+    'Add a @media (prefers-reduced-motion: reduce) rule (and JS check) that shows all content at opacity: 1 immediately without hiding the hero or reveal blocks.',
+  'no-js':
+    'Render primary text and media in initial HTML and gate opacity: 0 reveal styles behind a JS-added class so content stays visible without JavaScript.',
+  load:
+    'Ensure the target URL is reachable, returns a valid HTML document, and finishes loading within the navigation timeout.',
+  404:
+    'Configure your router/server so unknown routes return HTTP status 404 with a styled 404 page instead of 200 or a redirect.',
+  privacy:
+    'Add a reachable privacy policy page and link to it from the start page (typically in the footer).',
+  imprint:
+    'Add a reachable imprint / legal notice page (Impressum) linked from the start page.',
+  robots:
+    'Serve a valid /robots.txt returning HTTP 200.',
+  sitemap:
+    'Generate and serve /sitemap.xml (and reference it from /robots.txt).',
+  'og-image':
+    'Add a valid <meta property="og:image"> pointing to a reachable image asset returning HTTP 200 with an image/* Content-Type.',
+  consent:
+    'Remove or defer third-party trackers, embeds, and external font CDNs until after explicit user consent (self-host webfonts instead).',
+};
+
+function extractScreenFromGateMessage(message, scope) {
+  const m = String(message || '').match(/\[([\d,\s]+px)\]/i);
+  if (m) {
+    const firstWidth = m[1].match(/\d+/)?.[0];
+    return firstWidth ? `w${firstWidth}-top.jpg` : m[1];
+  }
+  return scope === 'site' ? 'site' : 'w1440-top.jpg';
+}
+
+export function mapGateToFailure(gate) {
+  const id = String(gate?.id || 'unknown');
+  const scope = String(gate?.scope || 'page');
+  const message = String(gate?.message || 'Launch gate failed').trim();
+  const screen = extractScreenFromGateMessage(message, scope);
+  const fix =
+    GATE_FIX_MAP[id] ||
+    `Inspect the failing "${id}" launch gate and fix the root cause in source code.`;
+
+  return {
+    id,
+    scope,
+    severity: 'critical',
+    screen,
+    defect: message,
+    fix,
+  };
+}
+
+export function mapAuditGates(auditReport) {
+  const rawGates = Array.isArray(auditReport?.gates) ? auditReport.gates : [];
+  return rawGates.map(mapGateToFailure);
+}
+
+const GATE_VISUAL_PATTERNS = {
+  collision:
+    /\b(overlap(?:s|ping)?\s+(?:text|label|value|copy|glyph)|text\s+(?:overlap|collision|collides)|collid(?:e|es|ing)|clipped\s+(?:text|label|line)|text\s+(?:overflow|overflows|spills)|overflows?\s+(?:its|the)\s+(?:card|container|box)|cut\s+off\s+(?:text|label)|crosses?\s+(?:the\s+)?(?:text|rule|border))\b/i,
+  contrast:
+    /\b(wcag|color\s+contrast|text\s+contrast|low[- ]contrast|insufficient\s+contrast|contrast\s+ratio|contrast\s+fail(?:ure|s|ed)?|fails?\s+contrast|poor\s+contrast|unreadable\s+(?:light|faint|gray|grey)|(?:\d+(?:\.\d+)?)\s*:\s*1)\b/i,
+  hscroll:
+    /\b(horizontal\s+(?:scroll|scrollbar|overflow)|overflow-x|scrollwidth|clip(?:s|ped|ping)?\s+past\s+(?:the\s+)?(?:viewport|right\s+edge)|horizontally\s+clipped|exceeds?\s+(?:the\s+)?viewport\s+width|wider\s+than\s+(?:the\s+)?(?:390|viewport|screen)|sideways\s+scroll)\b/i,
+  unfinished:
+    /\b(lorem\s+ipsum|placeholder\s+(?:copy|text|link|content|leak)|leaked\s+(?:template\s+)?placeholder|template\s+placeholder|href\s*=\s*["']?#["']?|dead\s+(?:#\s+)?link|todo\b|tbd\b|coming\s+soon\s+placeholder|unfinished\s+(?:placeholder|copy|link))\b|\{\{[^}]+\}\}|\[object\s+object\]/i,
+  images:
+    /\b(broken\s+image|missing\s+image|failed\s+to\s+load\s+image|image\s+failed\s+to\s+load|naturalwidth|img\s+404|broken\s+<img>)\b/i,
+  exception:
+    /\b(uncaught|js\s+error|javascript\s+error|runtime\s+error|console\s+error|pageerror|script\s+exception|unhandled\s+rejection)\b/i,
+  fonts:
+    /\b(webfont|web\s+font|@font-face|font\s+failed\s+to\s+load|unloaded\s+(?:web)?font|missing\s+webfont|system\s+font\s+fallback)\b/i,
+  alt: /\b(missing\s+alt|alt\s+attribute|empty\s+alt)\b/i,
+  wordjoin:
+    /\b(concatenated\s+words?|joined\s+words?|missing\s+space\s+between\s+inline|accessible\s+name\s+join)\b/i,
+  'reduced-motion': /\b(prefers-reduced-motion|reduced\s+motion)\b/i,
+  'no-js': /\b(without\s+javascript|no-js|noscript|blank\s+without\s+js)\b/i,
+  blank: /\b(blank\s+page|empty\s+document|no\s+visible\s+content)\b/i,
+  reveal: /\b(data-reveal|stuck\s+at\s+opacity\s*:\s*0|hidden\s+reveal)\b/i,
+};
+
+const GATE_ID_ALIASES = {
+  broken_img: 'images',
+  broken_images: 'images',
+  js_error: 'exception',
+  js_errors: 'exception',
+  overflow: 'hscroll',
+  horizontal_overflow: 'hscroll',
+};
+
+function canonicalGateId(id) {
+  const norm = String(id || '').trim().toLowerCase();
+  return GATE_ID_ALIASES[norm] || norm;
+}
+
+/**
+ * Returns true when a visual critic defect merely restates a deterministic gate
+ * that is already present in `gates_failed`, preventing duplicates from consuming
+ * the strictly capped `blockers` slots.
+ */
+export function visualRestatesFailedGate(visualItem, failedGateIds) {
+  if (!failedGateIds || failedGateIds.size === 0) return false;
+  const text = `${visualItem?.defect || ''} ${visualItem?.fix || ''}`;
+  if (/\bfailed\s+\d+\s+(?:deterministic\s+)?launch\s+gate/i.test(text)) {
+    return true;
+  }
+  for (const gateId of failedGateIds) {
+    const pattern = GATE_VISUAL_PATTERNS[gateId];
+    if (pattern && pattern.test(text)) return true;
+  }
+  return false;
+}
+
+/**
+ * Strictly prioritizes and caps blockers to prevent ESLint-style alert fatigue:
+ *   1. Deterministic launch gates (critical)
+ *   2. Team brandon.md rule violations (critical -> major -> minor)
+ *   3. Top non-gate visual / Anti-Slop-2026 / effect defects (critical -> major -> minor)
+ * Visual defects that merely restate an already-failed deterministic gate are
+ * filtered out so top blockers always reserve space for visual craft and brand rules.
+ */
+export function buildBlockers({
+  gatesFailed = [],
+  brandViolations = [],
+  visualDefects = [],
+  maxBlockers = DEFAULT_MAX_BLOCKERS,
+} = {}) {
+  const cap = Math.max(1, Math.min(20, Number.parseInt(String(maxBlockers ?? DEFAULT_MAX_BLOCKERS), 10) || DEFAULT_MAX_BLOCKERS));
+
+  const failedGateIds = new Set(gatesFailed.map((g) => canonicalGateId(g.id)));
+
+  const gateItems = gatesFailed.map((g) => ({
+    severity: 'critical',
+    source: 'gate',
+    gate_id: g.id,
+    screen: g.screen,
+    defect: g.defect,
+    fix: g.fix,
+  }));
+
+  const sortedBrand = [...brandViolations]
+    .sort((a, b) => (SEVERITY_RANK[normalizeSeverity(a.severity)] ?? 1) - (SEVERITY_RANK[normalizeSeverity(b.severity)] ?? 1))
+    .map((v) => ({
+      severity: normalizeSeverity(v.severity, 'major'),
+      source: 'brand_rule',
+      rule: v.rule,
+      screen: v.screen || 'w1440-top.jpg',
+      defect: v.observation,
+      fix: v.fix,
+    }));
+
+  const sortedVisual = [...visualDefects]
+    .sort((a, b) => {
+      const sevDiff =
+        (SEVERITY_RANK[normalizeSeverity(a.severity)] ?? 1) -
+        (SEVERITY_RANK[normalizeSeverity(b.severity)] ?? 1);
+      if (sevDiff !== 0) return sevDiff;
+      return (a.rank ?? 99) - (b.rank ?? 99);
+    })
+    .map((d) => ({
+      severity: normalizeSeverity(d.severity, 'major'),
+      source: 'visual',
+      pillar: d.pillar || null,
+      screen: d.screen || d.evidence_screen || 'w1440-top.jpg',
+      defect: d.defect,
+      fix: d.fix,
+    }))
+    .filter((item) => !visualRestatesFailedGate(item, failedGateIds));
+
+  const combined = [...gateItems, ...sortedBrand, ...sortedVisual];
+  const deduped = [];
+  const seen = new Set();
+
+  for (const item of combined) {
+    const key = `${item.source}|${item.screen}|${item.defect.toLowerCase().slice(0, 90)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(item);
+    if (deduped.length >= cap) break;
+  }
+
+  return deduped;
+}
+
+function mean(values) {
+  const valid = values.filter((v) => Number.isFinite(v));
+  if (valid.length === 0) return null;
+  return Number((valid.reduce((acc, v) => acc + v, 0) / valid.length).toFixed(2));
+}
+
+/**
+ * Averages pillar scores, dev criteria, and merges brand violations & defects
+ * across 1..N ensemble critic runs.
+ */
+export function aggregateEnsembleEvaluations(evaluations) {
+  if (!Array.isArray(evaluations) || evaluations.length === 0) {
+    throw new Error('Cannot aggregate empty evaluations list');
+  }
+  if (evaluations.length === 1) return evaluations[0];
+
+  const pillars = {
+    design: mean(evaluations.map((e) => e.pillars?.design)),
+    usability: mean(evaluations.map((e) => e.pillars?.usability)),
+    creativity: mean(evaluations.map((e) => e.pillars?.creativity)),
+    content: mean(evaluations.map((e) => e.pillars?.content)),
+  };
+
+  const weighted = computeWeightedPillarScore(pillars);
+  const overallScore = weighted ?? mean(evaluations.map((e) => e.overall_score));
+
+  const devCriteria = {
+    functionality: mean(evaluations.map((e) => e.dev_criteria?.functionality)),
+    semantics: mean(evaluations.map((e) => e.dev_criteria?.semantics)),
+    standards: mean(evaluations.map((e) => e.dev_criteria?.standards)),
+    performance: mean(evaluations.map((e) => e.dev_criteria?.performance)),
+    animation_tech: mean(evaluations.map((e) => e.dev_criteria?.animation_tech)),
+    mobile: mean(evaluations.map((e) => e.dev_criteria?.mobile)),
+  };
+
+  // Merge effect checks conservatively (worst status reported across models)
+  const effectChecks = EFFECT_CHECKS_CATALOG.map((meta) => {
+    const entries = evaluations
+      .map((e) => (e.effect_checks || []).find((c) => c.id === meta.id))
+      .filter(Boolean);
+    if (entries.length === 0) {
+      return { id: meta.id, name: meta.name, status: 'na_still', evidence: '' };
+    }
+    entries.sort(
+      (a, b) => (STATUS_WORST_RANK[a.status] ?? 3) - (STATUS_WORST_RANK[b.status] ?? 3)
+    );
+    return {
+      id: meta.id,
+      name: meta.name,
+      status: entries[0].status,
+      evidence: entries[0].evidence,
+    };
+  });
+
+  // Merge brand violations deduplicating by rule+screen, keeping highest severity
+  const brandMap = new Map();
+  for (const ev of evaluations) {
+    for (const v of ev.brand_violations || []) {
+      const key = `${v.rule.toLowerCase().slice(0, 60)}|${v.screen}`;
+      const existing = brandMap.get(key);
+      if (!existing) {
+        brandMap.set(key, { ...v, _votes: 1 });
+      } else {
+        existing._votes += 1;
+        if ((SEVERITY_RANK[v.severity] ?? 2) < (SEVERITY_RANK[existing.severity] ?? 2)) {
+          existing.severity = v.severity;
+        }
+      }
+    }
+  }
+  const brandViolations = [...brandMap.values()]
+    .sort((a, b) => {
+      const s = (SEVERITY_RANK[a.severity] ?? 2) - (SEVERITY_RANK[b.severity] ?? 2);
+      if (s !== 0) return s;
+      return b._votes - a._votes;
+    })
+    .map(({ _votes, ...rest }) => rest);
+
+  // Merge visual defects preferring consensus & severity
+  const defectMap = new Map();
+  for (const ev of evaluations) {
+    for (const d of ev.top_defects || []) {
+      const key = `${d.pillar || 'general'}|${d.screen}|${d.defect.toLowerCase().slice(0, 50)}`;
+      const existing = defectMap.get(key);
+      if (!existing) {
+        defectMap.set(key, { ...d, _votes: 1 });
+      } else {
+        existing._votes += 1;
+        if ((SEVERITY_RANK[d.severity] ?? 2) < (SEVERITY_RANK[existing.severity] ?? 2)) {
+          existing.severity = d.severity;
+        }
+      }
+    }
+  }
+  const topDefects = [...defectMap.values()]
+    .sort((a, b) => {
+      const s = (SEVERITY_RANK[a.severity] ?? 2) - (SEVERITY_RANK[b.severity] ?? 2);
+      if (s !== 0) return s;
+      if (b._votes !== a._votes) return b._votes - a._votes;
+      return (a.rank ?? 99) - (b.rank ?? 99);
+    })
+    .slice(0, 8)
+    .map(({ _votes, ...rest }, idx) => ({ ...rest, rank: idx + 1 }));
+
+  const summaries = evaluations.map((e) => e.summary).filter(Boolean);
+  const summary =
+    summaries.length > 0
+      ? `Ensemble (${evaluations.length} models, avg ${overallScore}): ${summaries[0]}`
+      : `Ensemble evaluation across ${evaluations.length} models averaged ${overallScore}.`;
+
+  return {
+    inferred_core_decision: evaluations.find((e) => e.inferred_core_decision)?.inferred_core_decision || '',
+    effect_checks: effectChecks,
+    pillars,
+    dev_criteria: devCriteria,
+    overall_score: overallScore,
+    jury_band: deriveJuryBand(overallScore),
+    summary,
+    brand_violations: brandViolations,
+    top_defects: topDefects,
+  };
+}
+
+/**
+ * Produces the final anti-ESLint-fatigue `brandon_audit` output contract.
+ */
+export function buildAuditVerdict({
+  url,
+  auditReport,
+  evaluation,
+  brandRules,
+  cwd = process.cwd(),
+  threshold = DEFAULT_THRESHOLD,
+  maxBlockers = DEFAULT_MAX_BLOCKERS,
+  usage,
+  evidence,
+  dryRun = false,
+  warnings = [],
+}) {
+  const numThreshold = Number.isFinite(Number(threshold)) ? Number(threshold) : DEFAULT_THRESHOLD;
+  const gatesFailed = mapAuditGates(auditReport);
+  const brandViolations = Array.isArray(evaluation?.brand_violations)
+    ? evaluation.brand_violations
+    : [];
+  const criticalBrandViolations = brandViolations.filter(
+    (v) => normalizeSeverity(v.severity) === 'critical'
+  );
+
+  const score = Number(evaluation.overall_score);
+  const passed =
+    gatesFailed.length === 0 &&
+    criticalBrandViolations.length === 0 &&
+    score >= numThreshold;
+
+  const verdict = passed ? 'PASS' : 'FIX';
+
+  const allPrioritized = buildBlockers({
+    gatesFailed,
+    brandViolations,
+    visualDefects: evaluation.top_defects || [],
+    maxBlockers,
+  });
+
+  const blockers = verdict === 'FIX' ? allPrioritized : [];
+  const advisoryNotes = verdict === 'PASS' ? allPrioritized.slice(0, 3) : [];
+
+  const loopGuidance =
+    verdict === 'PASS'
+      ? `PASS (score ${score} >= ${numThreshold}, 0 failed gates, 0 critical brand violations). Stop iterating and ship; do not start another fix loop.`
+      : `FIX required. Fix ONLY the ${blockers.length} listed blocker(s) in priority order (gates -> brand rules -> visual defects), then re-run brandon_audit. Run at most 2 fix iterations total to avoid token-burning loops; do not refactor unrelated passing sections.`;
+
+  // Fake-craft cap (synthetic CG / pastiche / no production imagery) from any judge in the ensemble.
+  const craftCap = [...new Set([
+    ...(evaluation?.art_direction_markers?.capped_by || []),
+    ...((usage?.per_model || []).flatMap((m) => m?.art_direction_markers?.capped_by || [])),
+  ])];
+
+  const captureStatus = auditReport?.captureStatus || 'ok';
+  const captureIssues = Array.isArray(auditReport?.captureIssues) ? auditReport.captureIssues : [];
+
+  const combinedWarnings = [...new Set([
+    ...captureIssues,
+    ...(Array.isArray(warnings) ? warnings : []),
+    ...(craftCap.length
+      ? [`Art-direction band capped by fake-craft signals (${craftCap.join(', ')}): Triple-A needs genuine production imagery and an ownable identity, not a procedural or derivative approximation.`]
+      : []),
+    ...(auditReport?.pendingAssetCount > 0
+      ? [`${auditReport.pendingAssetCount} unresolved PENDING ASSET plate(s) detected.`]
+      : []),
+    ...(brandRules?.truncated ? [`Brand rules file exceeded character limit and was truncated.`] : []),
+  ])];
+
+  const sanitizedEvidence = evidence
+    ? {
+        ...evidence,
+        dir: evidence.dir ? formatPublicPath(evidence.dir, { cwd }) : null,
+      }
+    : null;
+
+  return {
+    verdict,
+    url,
+    score,
+    threshold: numThreshold,
+    capture_status: captureStatus,
+    capture_issues: captureIssues,
+    jury_band: evaluation.jury_band || deriveJuryBand(score),
+    tier: deriveScoreTier(score),
+    craft_cap: craftCap,
+    pillars: evaluation.pillars,
+    dev_criteria: evaluation.dev_criteria,
+    summary: evaluation.summary,
+    gates_failed: gatesFailed,
+    brand_violations: brandViolations,
+    blockers,
+    advisory_notes: advisoryNotes,
+    anti_slop_2026: auditReport?.fingerprint?.antiSlop2026 ?? null,
+    rules_applied: {
+      active: Boolean(brandRules?.active),
+      source: brandRules?.source || 'none',
+      path: brandRules?.path ? formatPublicPath(brandRules.path, { cwd }) : null,
+    },
+    evidence: sanitizedEvidence,
+    loop_guidance: loopGuidance,
+    usage,
+    dry_run: Boolean(dryRun),
+    warnings: combinedWarnings,
+  };
+}

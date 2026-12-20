@@ -1,0 +1,43 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Detect Chrome/Chromium binary
+        run: |
+          if [ -z "${CHROME_PATH:-}" ]; then
+            for bin in google-chrome google-chrome-stable chromium chromium-browser; do
+              if command -v "$bin" >/dev/null 2>&1; then
+                echo "CHROME_PATH=$(command -v "$bin")" >> "$GITHUB_ENV"
+                break
+              fi
+            done
+          fi
+
+      - name: Verify Chrome binary
+        run: |
+          if [ -z "${CHROME_PATH:-}" ]; then
+            echo "No Chrome/Chromium binary found on runner." >&2
+            exit 1
+          fi
+          echo "Using CHROME_PATH=$CHROME_PATH"
+          "$CHROME_PATH" --version
+
+      - name: Run test suite
+        run: node --test ./test/*.test.mjs
+
+      - name: Verify npm package tarball
+        run: npm pack --dry-run

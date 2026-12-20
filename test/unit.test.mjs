@@ -1,0 +1,715 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { AUDIT_SCRIPT_PATH, DIRECTIONS_PATH, MAX_RULES_CHARS } from '../src/constants.mjs';
+import { inspectEvidenceDir, selectEvidenceImages, summarizeAuditForPrompt } from '../src/evidence.mjs';
+import { callOpenRouterVision, checkDeterministicBrandRules, estimateCostUsd } from '../src/openrouter.mjs';
+import { formatPublicPath } from '../src/paths.mjs';
+import { buildBrandonCriticPrompts, parseCriticResponse } from '../src/prompts.mjs';
+import {
+  BRANDON_RULES_TEMPLATE,
+  discoverBrandRules,
+  initRules,
+  truncateRulesSmart,
+} from '../src/rules.mjs';
+import { formatNavigationError } from '../src/runner.mjs';
+import {
+  aggregateEnsembleEvaluations,
+  buildAuditVerdict,
+  buildBlockers,
+  mapAuditGates,
+} from '../src/verdict.mjs';
+
+test('bundled assets resolve locally with zero parent-directory references', () => {
+  const auditSource = fs.readFileSync(AUDIT_SCRIPT_PATH, 'utf8');
+  assert.ok(fs.existsSync(DIRECTIONS_PATH), 'bundled directions.md must exist');
+  const directionsDecl = auditSource.match(/const DIRECTIONS_MD\s*=\s*([^\n;]+)/);
+  assert.ok(directionsDecl, 'audit.mjs must declare DIRECTIONS_MD');
+  assert.equal(directionsDecl[1].includes('..'), false, 'DIRECTIONS_MD must not traverse outside assets/');
+  assert.ok(auditSource.includes('./directions.md'), 'audit.mjs must resolve local ./directions.md');
+});
+
+test('buildBlockers prioritizes gates -> brand_rules -> visual defects and strictly caps at maxBlockers', () => {
+  const gatesFailed = [
+    { id: 'hscroll', scope: 'page', severity: 'critical', screen: 'w390-top.jpg', defect: 'Horizontal overflow 240px', fix: 'Fix overflow' },
+    { id: 'contrast', scope: 'page', severity: 'critical', screen: 'w1440-top.jpg', defect: 'Low contrast 1.5:1', fix: 'Raise contrast' },
+  ];
+  const brandViolations = [
+    { severity: 'minor', rule: 'PREFER tight headings', screen: 'w1440-top.jpg', observation: 'Wide tracking', fix: 'Tighten letter-spacing' },
+    { severity: 'critical', rule: 'NEVER neon cyan', screen: 'w1440-top.jpg', observation: 'Neon cyan CTA', fix: 'Use #111111' },
+  ];
+  const visualDefects = [
+    { rank: 1, severity: 'major', pillar: 'design', screen: 'w1440-top.jpg', defect: 'Defect A', fix: 'Fix A' },
+    { rank: 2, severity: 'major', pillar: 'usability', screen: 'w390-top.jpg', defect: 'Defect B', fix: 'Fix B' },
+    { rank: 3, severity: 'minor', pillar: 'content', screen: 'w1440-top.jpg', defect: 'Defect C', fix: 'Fix C' },
+    { rank: 4, severity: 'minor', pillar: 'creativity', screen: 'w1440-top.jpg', defect: 'Defect D', fix: 'Fix D' },
+  ];
+
+  const defaultCapped = buildBlockers({ gatesFailed, brandViolations, visualDefects });
+  assert.equal(defaultCapped.length, 5, 'default cap must be <= 5');
+  assert.equal(defaultCapped[0].source, 'gate');
+  assert.equal(defaultCapped[1].source, 'gate');
+  assert.equal(defaultCapped[2].source, 'brand_rule');
+  assert.equal(defaultCapped[2].severity, 'critical', 'critical brand rule must rank ahead of minor brand rule');
+  assert.equal(defaultCapped[3].source, 'brand_rule');
+  assert.equal(defaultCapped[4].source, 'visual');
+
+  const tightCap = buildBlockers({ gatesFailed, brandViolations, visualDefects, maxBlockers: 3 });
+  assert.equal(tightCap.length, 3);
+  for (const item of tightCap) {
+    assert.ok(item.severity && item.source && item.screen && item.defect && item.fix);
+  }
+});
+
+test('buildAuditVerdict enforces PASS/FIX rules across gates, critical brand rules, and threshold', () => {
+  const baseEval = {
+    overall_score: 7.4,
+    jury_band: 'Honorable Mention-ready',
+    pillars: { design: 7.5, usability: 7.4, creativity: 7.2, content: 7.4 },
+    dev_criteria: { functionality: 7.5, semantics: 7.5, standards: 7.5, performance: 7.5, animation_tech: 7.0, mobile: 7.5 },
+    summary: 'Clean editorial layout.',
+    brand_violations: [],
+    top_defects: [{ rank: 1, severity: 'minor', pillar: 'creativity', screen: 'w1440-top.jpg', defect: 'Subtle polish opportunity', fix: 'Refine grid rhythm' }],
+  };
+  const common = {
+    url: 'http://localhost:3000',
+    brandRules: { active: true, source: 'auto', path: '/tmp/brandon.md' },
+    usage: { models: ['anthropic/claude-sonnet-5.5'], prompt_tokens: 100, completion_tokens: 50, cost_usd: 0.01, latency_ms: 500 },
+    evidence: { kept: false, dir: null, frames_analyzed: ['w1440-top.jpg'] },
+  };
+
+  // Case 1: Clean PASS
+  const passRes = buildAuditVerdict({
+    ...common,
+    auditReport: { gates: [] },
+    evaluation: baseEval,
+  });
+  assert.equal(passRes.verdict, 'PASS');
+  assert.equal(passRes.blockers.length, 0);
+  assert.match(passRes.loop_guidance, /Stop iterating/i);
+
+  // Case 2: High score but failed launch gate => FIX
+  const gateFailRes = buildAuditVerdict({
+    ...common,
+    auditReport: { gates: [{ id: 'hscroll', scope: 'page', message: '[390px] overflow 40px' }] },
+    evaluation: { ...baseEval, overall_score: 8.2 },
+  });
+  assert.equal(gateFailRes.verdict, 'FIX');
+  assert.equal(gateFailRes.gates_failed.length, 1);
+  assert.equal(gateFailRes.blockers[0].source, 'gate');
+  assert.match(gateFailRes.loop_guidance, /at most 2 fix iterations/i);
+
+  // Case 3: High score, 0 gates, critical brand violation => FIX
+  const brandFailRes = buildAuditVerdict({
+    ...common,
+    auditReport: { gates: [] },
+    evaluation: {
+      ...baseEval,
+      overall_score: 8.1,
+      brand_violations: [{ severity: 'critical', rule: 'NEVER cyan', screen: 'w1440-top.jpg', observation: 'Cyan hero', fix: 'Remove cyan' }],
+    },
+  });
+  assert.equal(brandFailRes.verdict, 'FIX');
+  assert.equal(brandFailRes.blockers[0].source, 'brand_rule');
+
+  // Case 4: High score, 0 gates, minor brand violation => PASS
+  const minorBrandRes = buildAuditVerdict({
+    ...common,
+    auditReport: { gates: [] },
+    evaluation: {
+      ...baseEval,
+      brand_violations: [{ severity: 'minor', rule: 'PREFER short eyebrow', screen: 'w1440-top.jpg', observation: 'Slightly long eyebrow', fix: 'Shorten by 2 words' }],
+    },
+  });
+  assert.equal(minorBrandRes.verdict, 'PASS');
+
+  // Case 5: 0 gates, 0 brand violations, score just below default 6.46 => FIX
+  const lowScoreRes = buildAuditVerdict({
+    ...common,
+    auditReport: { gates: [] },
+    evaluation: { ...baseEval, overall_score: 6.45 },
+  });
+  assert.equal(lowScoreRes.verdict, 'FIX');
+});
+
+test('aggregateEnsembleEvaluations averages pillars and merges violations across 3 models', () => {
+  const m1 = parseCriticResponse(
+    JSON.stringify({
+      pillars: { design: 7.0, usability: 7.0, creativity: 7.0, content: 7.0 },
+      overall_score: 7.0,
+      summary: 'Model 1 summary.',
+      brand_violations: [{ severity: 'blocker', rule: 'NEVER cyan', screen: 'w1440-top.jpg', observation: 'Cyan button', fix: 'Use ink' }],
+      top_defects: [{ rank: 1, severity: 'major', pillar: 'design', evidence_screen: 'w1440-top.jpg', defect: 'Crowded header', fix: 'Increase spacing' }],
+    })
+  );
+  const m2 = parseCriticResponse(
+    JSON.stringify({
+      pillars: { design: 8.0, usability: 7.0, creativity: 7.0, content: 8.0 },
+      overall_score: 7.5,
+      summary: 'Model 2 summary.',
+      brand_violations: [{ severity: 'major', rule: 'NEVER cyan', screen: 'w1440-top.jpg', observation: 'Cyan button', fix: 'Use ink' }],
+      top_defects: [{ rank: 1, severity: 'major', pillar: 'design', evidence_screen: 'w1440-top.jpg', defect: 'Crowded header', fix: 'Increase spacing' }],
+    })
+  );
+  const m3 = parseCriticResponse(
+    JSON.stringify({
+      pillars: { design: 7.5, usability: 7.0, creativity: 7.0, content: 7.5 },
+      overall_score: 7.25,
+      summary: 'Model 3 summary.',
+      brand_violations: [],
+      top_defects: [],
+    })
+  );
+
+  const agg = aggregateEnsembleEvaluations([m1, m2, m3]);
+  assert.equal(agg.pillars.design, 7.5);
+  assert.equal(agg.pillars.usability, 7.0);
+  assert.equal(agg.overall_score, 7.25);
+  assert.equal(agg.brand_violations.length, 1);
+  assert.equal(agg.brand_violations[0].severity, 'critical', 'blocker normalized to critical and preserved');
+});
+
+test('initRules and discoverBrandRules handle priority order, explicit path, and overwrite protection', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'brandon-rules-test-'));
+  try {
+    // None present
+    assert.equal(discoverBrandRules({ cwd: tmpDir }).active, false);
+
+    // DESIGN.md fallback
+    fs.writeFileSync(path.join(tmpDir, 'DESIGN.md'), '# Design fallback\n', 'utf8');
+    let found = discoverBrandRules({ cwd: tmpDir });
+    assert.equal(found.active, true);
+    assert.equal(found.filename, 'DESIGN.md');
+
+    // .brandon/rules.md takes priority over DESIGN.md
+    fs.mkdirSync(path.join(tmpDir, '.brandon'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, '.brandon/rules.md'), '# Dot brandon rules\n', 'utf8');
+    found = discoverBrandRules({ cwd: tmpDir });
+    assert.equal(found.filename, '.brandon/rules.md');
+
+    // initRules creates ./brandon.md which takes top priority
+    const init1 = initRules({ dir: tmpDir });
+    assert.equal(init1.created, true);
+    found = discoverBrandRules({ cwd: tmpDir });
+    assert.equal(found.filename, 'brandon.md');
+    assert.equal(found.source, 'auto_discovered');
+
+    // Refuses overwrite unless overwrite: true
+    assert.throws(() => initRules({ dir: tmpDir }), /already exists/i);
+    const init2 = initRules({ dir: tmpDir, overwrite: true });
+    assert.equal(init2.created, true);
+
+    // Explicit rules_path overrides auto-discovery and throws if missing
+    const customPath = path.join(tmpDir, 'custom-rules.md');
+    fs.writeFileSync(customPath, '# Custom rules\n', 'utf8');
+    found = discoverBrandRules({ rulesPath: 'custom-rules.md', cwd: tmpDir });
+    assert.equal(found.source, 'explicit');
+    assert.equal(found.filename, 'custom-rules.md');
+
+    assert.throws(() => discoverBrandRules({ rulesPath: 'does-not-exist.md', cwd: tmpDir }), /not found/i);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('OpenRouter client strips unsupported 400 params, computes fallback cost, and fails fast without key', async () => {
+  await assert.rejects(
+    () =>
+      callOpenRouterVision({
+        model: 'anthropic/claude-sonnet-5.5',
+        system: 'sys',
+        userText: 'user',
+        encodedImages: [],
+        env: {},
+      }),
+    /OPENROUTER_API_KEY/
+  );
+
+  let attempts = 0;
+  const seenPayloads = [];
+  const mockFetch = async (_url, opts) => {
+    attempts++;
+    const body = JSON.parse(opts.body);
+    seenPayloads.push(body);
+    if (attempts === 1) {
+      return {
+        ok: false,
+        status: 400,
+        headers: new Map(),
+        text: async () => 'Provider rejected response_format json_object and reasoning',
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: new Map(),
+      text: async () =>
+        JSON.stringify({
+          choices: [{ message: { content: '{"overall_score":7.5,"pillars":{"design":7.5,"usability":7.5,"creativity":7.5,"content":7.5}}' } }],
+          usage: { prompt_tokens: 1000, completion_tokens: 500 },
+        }),
+    };
+  };
+
+  const res = await callOpenRouterVision({
+    model: 'anthropic/claude-sonnet-5.5',
+    system: 'sys',
+    userText: 'user',
+    encodedImages: [],
+    reasoningEffort: 'low',
+    env: { OPENROUTER_API_KEY: 'mock-openrouter-test-token' },
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(attempts, 2);
+  assert.ok(seenPayloads[0].response_format);
+  assert.ok(seenPayloads[0].reasoning);
+  assert.equal(seenPayloads[1].response_format, undefined);
+  assert.equal(seenPayloads[1].reasoning, undefined);
+  assert.equal(res.usage.costSource, 'estimated');
+  assert.ok(res.usage.costUsd > 0);
+
+  const native = estimateCostUsd({
+    model: 'anthropic/claude-sonnet-5.5',
+    promptTokens: 1000,
+    completionTokens: 500,
+    nativeCost: 0.012345,
+  });
+  assert.equal(native.costUsd, 0.012345);
+  assert.equal(native.costSource, 'openrouter');
+});
+
+test('formatPublicPath and buildAuditVerdict relativize or redact local paths with zero home-dir leakage', () => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'brandon-path-cwd-'));
+  const otherTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'brandon-mcp-ev-'));
+  const macUsersPrefix = path.posix.join('/', 'Users', '');
+  try {
+    const insideRules = path.join(workDir, '.brandon', 'rules.md');
+    const insideEvidence = path.join(workDir, 'reports', 'evidence');
+    const externalHomePath = path.join(os.homedir(), 'private-project', 'brandon.md');
+    const syntheticUsersPath = path.posix.join('/', 'Users', 'example-dev', 'secret-repo', 'audit-evidence');
+
+    assert.equal(formatPublicPath(insideRules, { cwd: workDir }), '.brandon/rules.md');
+    assert.equal(formatPublicPath(insideEvidence, { cwd: workDir }), 'reports/evidence');
+    assert.equal(formatPublicPath(otherTmpDir, { cwd: workDir }), '<temp>');
+    assert.equal(
+      formatPublicPath(path.join(os.tmpdir(), 'custom-evidence-dir'), { cwd: workDir }),
+      '<temp>/custom-evidence-dir'
+    );
+    assert.equal(formatPublicPath(externalHomePath, { cwd: workDir }), 'brandon.md');
+    assert.equal(formatPublicPath(syntheticUsersPath, { cwd: workDir }), 'audit-evidence');
+    assert.equal(formatPublicPath(null, { cwd: workDir }), null);
+
+    const verdict = buildAuditVerdict({
+      url: 'http://localhost:3000',
+      cwd: workDir,
+      auditReport: { gates: [] },
+      evaluation: {
+        overall_score: 7.5,
+        jury_band: 'Honorable Mention-ready',
+        pillars: { design: 7.5, usability: 7.5, creativity: 7.5, content: 7.5 },
+        dev_criteria: {},
+        summary: 'Clean.',
+        brand_violations: [],
+        top_defects: [],
+      },
+      brandRules: { active: true, source: 'explicit', path: externalHomePath },
+      usage: { models: ['dry-run'], prompt_tokens: 0, completion_tokens: 0, cost_usd: 0, latency_ms: 10 },
+      evidence: { kept: true, dir: syntheticUsersPath, frames_analyzed: ['w1440-top.jpg'] },
+    });
+
+    assert.equal(verdict.rules_applied.path, 'brandon.md');
+    assert.equal(verdict.evidence.dir, 'audit-evidence');
+    const serialized = JSON.stringify(verdict);
+    assert.equal(serialized.includes(os.homedir()), false, 'Serialized verdict must not contain os.homedir()');
+    assert.equal(serialized.includes(macUsersPrefix), false, 'Serialized verdict must not contain host home prefix');
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+    fs.rmSync(otherTmpDir, { recursive: true, force: true });
+  }
+});
+
+test('hscroll fix hint recommends layout root fixes rather than masking with overflow-x: clip', () => {
+  const mapped = mapAuditGates({
+    gates: [{ id: 'hscroll', scope: 'page', message: '[390px] clipped overflow past 390px' }],
+  });
+  assert.equal(mapped.length, 1);
+  assert.match(mapped[0].fix, /min-width:\s*0/i);
+  assert.match(mapped[0].fix, /max-width:\s*100%/i);
+  assert.match(mapped[0].fix, /Do not mask/i);
+});
+
+test('buildBrandonCriticPrompts instructs critic to respect stated viewport scope for brand_violations and enforces Anti-Slop 2026 calibration', () => {
+  const { system } = buildBrandonCriticPrompts({
+    auditSummary: {},
+    brandRules: {
+      active: true,
+      filename: 'brandon.md',
+      content: '- Desktop only: Display primary nav links inline in one row.',
+    },
+    images: [
+      { filename: 'w1440-top.jpg', role: 'desktop top' },
+      { filename: 'w390-top.jpg', role: 'mobile top' },
+    ],
+  });
+  assert.match(system, /Respect the stated viewport or breakpoint scope of each rule/i);
+  assert.match(system, /desktop-only rules/i);
+  assert.match(system, /w1440-\*/i);
+  assert.match(system, /w390-\*/i);
+  assert.match(system, /Never report a desktop-scoped rule as a violation on mobile/i);
+  assert.match(system, /Anti-Slop 2026 Calibration/i);
+  assert.match(system, /fingerprint\.antiSlop2026/);
+  assert.match(system, /overloadedBands/);
+  assert.match(system, /microTypeSteps/);
+  assert.match(system, /repeatedSplitHeaders/);
+  assert.match(system, /ctaPrimaryColors/);
+  assert.match(system, /accentOverloadBands/);
+  assert.match(system, /decorativeEmojisInUi/);
+  assert.match(system, /unattributedHeroStats/);
+  assert.match(system, /stripe\.com/i);
+  assert.match(system, />=\s*6\.5/);
+});
+
+test('unfinished gate fix guidance covers leaked placeholders and deduplicates placeholder visual restatements', () => {
+  const mapped = mapAuditGates({
+    gates: [{ id: 'unfinished', scope: 'page', message: '[1440px] unfinished content: placeholders 2 ({{user_name}}, [object Object])' }],
+  });
+  assert.equal(mapped.length, 1);
+  assert.match(mapped[0].fix, /\{\{\.\.\.\}\}/);
+  assert.match(mapped[0].fix, /\[object Object\]/);
+  assert.match(mapped[0].fix, /undefined\/NaN/);
+
+  const blockers = buildBlockers({
+    gatesFailed: mapped,
+    visualDefects: [
+      { rank: 1, severity: 'critical', pillar: 'content', screen: 'w1440-top.jpg', defect: 'Leaked template placeholder {{user_name}} in headline', fix: 'Bind real username' },
+      { rank: 2, severity: 'major', pillar: 'design', screen: 'w1440-top.jpg', defect: 'Below-the-fold band mixes 7 distinct font sizes', fix: 'Consolidate scale' },
+    ],
+    maxBlockers: 5,
+  });
+  assert.equal(blockers.length, 2);
+  assert.equal(blockers[0].gate_id, 'unfinished');
+  assert.equal(blockers[1].source, 'visual');
+  assert.match(blockers[1].defect, /7 distinct font sizes/i);
+});
+
+test('buildBlockers deduplicates visual restatements of failed gates so non-gate craft blockers stay in top 5', () => {
+  const gatesFailed = [
+    { id: 'contrast', scope: 'page', severity: 'critical', screen: 'w1440-top.jpg', defect: 'Low contrast 1.6:1', fix: 'Raise contrast to >= 4.5:1' },
+    { id: 'hscroll', scope: 'page', severity: 'critical', screen: 'w390-top.jpg', defect: '[390px] overflow 180px', fix: 'Fix flex/grid min-width: 0' },
+    { id: 'unfinished', scope: 'page', severity: 'critical', screen: 'w1440-top.jpg', defect: 'Placeholder href="#" links', fix: 'Replace placeholder links' },
+  ];
+  const visualDefects = [
+    { rank: 1, severity: 'critical', pillar: 'usability', screen: 'w1440-top.jpg', defect: 'Light gray body copy fails WCAG AA text contrast ratio (1.6:1)', fix: 'Darken text color' },
+    { rank: 2, severity: 'critical', pillar: 'usability', screen: 'w390-top.jpg', defect: 'Horizontal overflow at 390px causes sideways scroll past viewport width', fix: 'Constrain cards' },
+    { rank: 3, severity: 'critical', pillar: 'content', screen: 'w1440-top.jpg', defect: 'Lorem ipsum placeholder text and dead href="#" buttons', fix: 'Write real copy' },
+    { rank: 4, severity: 'major', pillar: 'design', screen: 'w1440-top.jpg', defect: 'Hand-drawn inline SVG fake dashboard mockup instead of real product UI', fix: 'Replace inline SVG with real product imagery' },
+    { rank: 5, severity: 'major', pillar: 'design', screen: 'w1440-top.jpg', defect: '7 distinct font sizes above the fold and 4-line hero H1', fix: 'Consolidate to 3-4 type roles and 2-line H1' },
+    { rank: 6, severity: 'minor', pillar: 'design', screen: 'w1440-top.jpg', defect: 'Weak typographic contrast between section H2 and lead copy', fix: 'Increase H2 scale' },
+  ];
+
+  const blockers = buildBlockers({ gatesFailed, brandViolations: [], visualDefects, maxBlockers: 5 });
+  assert.equal(blockers.length, 5);
+  assert.deepEqual(
+    blockers.slice(0, 3).map((b) => b.gate_id),
+    ['contrast', 'hscroll', 'unfinished']
+  );
+  assert.equal(blockers[3].source, 'visual');
+  assert.match(blockers[3].defect, /inline SVG fake dashboard/i);
+  assert.equal(blockers[4].source, 'visual');
+  assert.match(blockers[4].defect, /7 distinct font sizes/i);
+
+  const aliasBlockers = buildBlockers({
+    gatesFailed: [
+      { id: 'broken_img', scope: 'page', severity: 'critical', screen: 'w1440-top.jpg', defect: '2 broken images', fix: 'Fix img src' },
+      { id: 'js_error', scope: 'page', severity: 'critical', screen: 'w1440-top.jpg', defect: 'Uncaught ReferenceError', fix: 'Fix JS error' },
+      { id: 'contrast', scope: 'page', severity: 'critical', screen: 'w1440-top.jpg', defect: 'Contrast failure', fix: 'Fix color contrast' },
+    ],
+    visualDefects: [
+      { rank: 1, severity: 'critical', pillar: 'dev', screen: 'w1440-top.jpg', defect: 'Broken image with naturalWidth 0 in hero', fix: 'Fix asset path' },
+      { rank: 2, severity: 'critical', pillar: 'dev', screen: 'w1440-top.jpg', defect: 'Uncaught JS error logged in console', fix: 'Fix runtime bug' },
+      { rank: 3, severity: 'major', pillar: 'design', screen: 'w1440-top.jpg', defect: 'Weak typographic contrast between section H2 and lead copy', fix: 'Increase H2 scale' },
+    ],
+    maxBlockers: 5,
+  });
+  assert.equal(aliasBlockers.length, 4);
+  assert.equal(aliasBlockers[3].source, 'visual');
+  assert.match(aliasBlockers[3].defect, /typographic contrast/i);
+});
+
+test('24k-char Refero-style DESIGN.md loads cleanly via discoverBrandRules without truncation', () => {
+  assert.equal(MAX_RULES_CHARS, 32000);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'brandon-design-md-24k-'));
+  try {
+    const sections = [
+      '# Acme Refero DESIGN.md\n\nAuthoritative product design specification.\n',
+      '## 1. Essentials\n- Lead with a single focal visual and tight 3-4 role type hierarchy.\n',
+      '## 2. Colors\n| Token | Hex |\n| --- | --- |\n| bg | #FAF9F6 |\n| ink | #141413 |\n',
+      '## 3. Typography\n- Display: Inter Tight 600, Body: Inter 400.\n',
+      `## 4. Section Recipes\n${'- Observed / Transfer / Build / Avoid block for flagship sections.\n'.repeat(320)}`,
+      '## 5. Do\'s and Don\'ts\n- NEVER: Ship fake inline SVG dashboards.\n- Do not: Use purple-cyan hero gradients.\n',
+    ];
+    const fullDoc = sections.join('\n\n');
+    assert.ok(fullDoc.length > 21000 && fullDoc.length < 28000, `Expected ~24k fixture, got ${fullDoc.length}`);
+    fs.writeFileSync(path.join(tmpDir, 'DESIGN.md'), fullDoc, 'utf8');
+
+    const loaded = discoverBrandRules({ cwd: tmpDir });
+    assert.equal(loaded.active, true);
+    assert.equal(loaded.filename, 'DESIGN.md');
+    assert.equal(loaded.truncated, false);
+    assert.equal(loaded.content.length, fullDoc.trim().length);
+    assert.match(loaded.content, /NEVER: Ship fake inline SVG dashboards/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('truncateRulesSmart preserves Essentials and trailing Do\'s and Don\'ts / NEVER rules on >32k specs', () => {
+  const fillerGallery = '## 4. Component Showcase\n' + 'Card layout note and spacing rationale line.\n'.repeat(800);
+  const hugeDoc = [
+    '# Enterprise DESIGN.md\n\nCore specification header.\n\n```md\n## Not a real section inside code fence\n```',
+    '## 1. Essentials\n- Opening stage must anchor brand and offer within 5 seconds.\n- Contrast chapter separates technical proof.',
+    '## 2. Colors\n- Primary canvas #FAF9F6, Primary CTA #D9532F.',
+    '## 3. Typography\n- H1 56px, Body 16px, <=5 distinct sizes per viewport.',
+    fillerGallery,
+    '## 5. Motion Details\n- Smooth 240ms cubic-bezier easing on drawer open.',
+    '## 6. Do\'s and Don\'ts\n- NEVER: Use neon cyan buttons or fake inline SVG dashboards.\n- Do not: Repeat identical split headers across sections.',
+  ].join('\n\n');
+
+  assert.ok(hugeDoc.length > 32000, `Expected >32k fixture, got ${hugeDoc.length}`);
+
+  const result = truncateRulesSmart(hugeDoc, MAX_RULES_CHARS);
+  assert.equal(result.truncated, true);
+  assert.ok(result.content.length <= MAX_RULES_CHARS, `Expected <= ${MAX_RULES_CHARS}, got ${result.content.length}`);
+  assert.match(result.content, /## 1\. Essentials/);
+  assert.match(result.content, /Opening stage must anchor brand/);
+  assert.match(result.content, /## 6\. Do's and Don'ts/);
+  assert.match(result.content, /NEVER: Use neon cyan buttons/);
+  assert.match(result.content, /## 2\. Colors/);
+  assert.match(result.content, /## 3\. Typography/);
+  assert.match(result.content, /## Not a real section inside code fence/, 'fenced ## heading must stay inside preamble');
+  assert.match(result.content, /Preserved sections:.*1\. Essentials.*6\. Do's and Don'ts/);
+  assert.ok(result.preservedSections.includes('1. Essentials'));
+  assert.ok(result.preservedSections.includes("6. Do's and Don'ts"));
+  assert.ok(result.omittedSections.includes('4. Component Showcase'));
+
+  // End-to-end check through discoverBrandRules
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'brandon-design-md-35k-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'DESIGN.md'), hugeDoc, 'utf8');
+    const loaded = discoverBrandRules({ cwd: tmpDir });
+    assert.equal(loaded.truncated, true);
+    assert.match(loaded.content, /NEVER: Use neon cyan buttons/);
+    assert.ok(loaded.preservedSections.includes("6. Do's and Don'ts"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('buildBrandonCriticPrompts supports DESIGN.md Do/Don\'t mapping, Only for: page-type scoping, Unknown handling, and Section recipes', () => {
+  const { system } = buildBrandonCriticPrompts({
+    auditSummary: {},
+    brandRules: {
+      active: true,
+      filename: 'DESIGN.md',
+      content: '## Essentials\n- Clean editorial frame.\n## Do\'s and Don\'ts\n- Do not: Use neon gradients.\n- Only for: pricing pages: Show annual toggle.\n- Unknown: Dark mode tokens.',
+    },
+    images: [{ filename: 'w1440-top.jpg', role: 'desktop top' }],
+  });
+
+  assert.match(system, /Do not/i);
+  assert.match(system, /Don't/i);
+  assert.match(system, /Forbidden/i);
+  assert.match(system, /Avoid:/i);
+  assert.match(system, /Essentials/i);
+  assert.match(system, /Only for: pricing pages/i);
+  assert.match(system, /Only for: culture & recruitment pages/i);
+  assert.match(system, /Page-type variants/i);
+  assert.match(system, /never flag a pricing-only/i);
+  assert.match(system, /marked `Unknown` as unspecified/i);
+  assert.match(system, /Section recipes/i);
+  assert.match(system, /`Build`/);
+});
+
+test('BRANDON_RULES_TEMPLATE stays under 10k chars and includes hybrid Refero + Brandon enforcement schema', () => {
+  assert.ok(
+    BRANDON_RULES_TEMPLATE.length < 10000,
+    `Expected BRANDON_RULES_TEMPLATE < 10000 chars, got ${BRANDON_RULES_TEMPLATE.length}`
+  );
+  assert.match(BRANDON_RULES_TEMPLATE, /## Enforcement Levels/);
+  assert.match(BRANDON_RULES_TEMPLATE, /## 1\. Essentials/);
+  assert.match(BRANDON_RULES_TEMPLATE, /## 5\. Section Recipes/);
+  assert.match(BRANDON_RULES_TEMPLATE, /\*\*Observed:\*\*/);
+  assert.match(BRANDON_RULES_TEMPLATE, /\*\*Transfer:\*\*/);
+  assert.match(BRANDON_RULES_TEMPLATE, /\*\*Build:\*\*/);
+  assert.match(BRANDON_RULES_TEMPLATE, /\*\*Avoid:\*\*/);
+  assert.match(BRANDON_RULES_TEMPLATE, /Only for:/);
+  assert.match(BRANDON_RULES_TEMPLATE, /Unknown/);
+  assert.match(BRANDON_RULES_TEMPLATE, /## 9\. Intentional Exceptions/);
+  assert.match(BRANDON_RULES_TEMPLATE, /\*\*ALLOW:\*\*/);
+  assert.match(BRANDON_RULES_TEMPLATE, /\*\*EXCEPTION:\*\*/);
+  assert.match(BRANDON_RULES_TEMPLATE, /\*\*MUST:\*\*/);
+  assert.match(BRANDON_RULES_TEMPLATE, /\*\*NEVER:\*\*/);
+  assert.equal(BRANDON_RULES_TEMPLATE.includes('—'), false, 'template should avoid em-dashes');
+});
+
+test('Intentional Exceptions are preserved during truncation, honored in critic prompt, and skipped by deterministic parser', () => {
+  const filler = '## 4. Component Showcase\n' + 'Spacing note line for layout catalog.\n'.repeat(900);
+  const hugeDoc = [
+    '# Brand Rules',
+    '## 1. Essentials\n- Keep visual restraint.',
+    filler,
+    '## 9. Intentional Exceptions\n- ALLOW: Subtle ambient ASCII mark in hero background is intentional.\n- EXCEPTION: Interactive browser demo frame is intentional.',
+  ].join('\n\n');
+  assert.ok(hugeDoc.length > MAX_RULES_CHARS);
+
+  const truncated = truncateRulesSmart(hugeDoc, MAX_RULES_CHARS);
+  assert.equal(truncated.truncated, true);
+  assert.ok(truncated.preservedSections.includes('9. Intentional Exceptions'));
+  assert.match(truncated.content, /Subtle ambient ASCII mark in hero background/);
+
+  const { system } = buildBrandonCriticPrompts({
+    auditSummary: {},
+    brandRules: {
+      active: true,
+      filename: 'brandon.md',
+      content: '## Intentional Exceptions\n- ALLOW: Subtle hero ASCII mark.',
+    },
+    images: [{ filename: 'w1440-top.jpg', role: 'desktop_top' }],
+  });
+  assert.match(system, /Intentional Exceptions/);
+  assert.match(system, /Creative Director sign-offs/i);
+  assert.match(system, /never set negative `art_direction_markers`/i);
+
+  // Deterministic parser: approved color before NEVER or after MUST must never trigger;
+  // rules inside ## Intentional Exceptions or ALLOW/EXCEPTION lines must be skipped.
+  const rulesContent = [
+    '## Palette',
+    '- **MUST:** Use #F7F8FA primary canvas — NEVER use #0D0A1A dark violet.',
+    '- **NEVER:** Use #FF00FF neon pink (MUST use #111111 instead).',
+    '## Intentional Exceptions',
+    '- ALLOW: NEVER replace #F7F8FA or subtle ambient background texture.',
+    '- EXCEPTION: #0D0A1A allowed inside archived historical specimen.',
+  ].join('\n');
+
+  const cleanRun = checkDeterministicBrandRules(
+    { active: true, filename: 'brandon.md', content: rulesContent },
+    { fingerprint: { palette: ['#F7F8FA', '#111111'] }, gates: [] },
+    'w1440-top.jpg'
+  );
+  assert.deepEqual(cleanRun, [], 'Approved colors #F7F8FA and #111111 must not trigger false violations');
+
+  const dirtyRun = checkDeterministicBrandRules(
+    { active: true, filename: 'brandon.md', content: rulesContent },
+    { fingerprint: { palette: ['#F7F8FA', '#0D0A1A', '#FF00FF'] }, gates: [] },
+    'w1440-top.jpg'
+  );
+  assert.equal(dirtyRun.length, 2);
+  assert.ok(dirtyRun.some((v) => v.observation.includes('#0D0A1A')));
+  assert.ok(dirtyRun.some((v) => v.observation.includes('#FF00FF')));
+});
+
+test('selectEvidenceImages deduplicates identical scroll frames per viewport while preserving distinct scroll frames', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'brandon-ev-dedupe-'));
+  try {
+    const topDesktop = Buffer.from('DESKTOP-TOP-FRAME-BYTES');
+    const uniqueScroll1 = Buffer.from('DESKTOP-SCROLL-UNIQUE-1');
+    const uniqueScroll2 = Buffer.from('DESKTOP-SCROLL-UNIQUE-2');
+    const topMobile = Buffer.from('MOBILE-TOP-FRAME-BYTES');
+
+    fs.writeFileSync(path.join(tmpDir, 'w1440-top.jpg'), topDesktop);
+    // Scroll 1..2 identical to top, scroll 3 unique, scroll 4 duplicate of scroll 3, scroll 5 unique
+    fs.writeFileSync(path.join(tmpDir, 'w1440-scroll-01.jpg'), topDesktop);
+    fs.writeFileSync(path.join(tmpDir, 'w1440-scroll-02.jpg'), topDesktop);
+    fs.writeFileSync(path.join(tmpDir, 'w1440-scroll-03.jpg'), uniqueScroll1);
+    fs.writeFileSync(path.join(tmpDir, 'w1440-scroll-04.jpg'), uniqueScroll1);
+    fs.writeFileSync(path.join(tmpDir, 'w1440-scroll-05.jpg'), uniqueScroll2);
+
+    // Mobile page does not scroll at all: all scroll frames identical to w390-top
+    fs.writeFileSync(path.join(tmpDir, 'w390-top.jpg'), topMobile);
+    fs.writeFileSync(path.join(tmpDir, 'w390-scroll-01.jpg'), topMobile);
+    fs.writeFileSync(path.join(tmpDir, 'w390-scroll-02.jpg'), topMobile);
+
+    const inspected = inspectEvidenceDir(tmpDir);
+    const selected = selectEvidenceImages(inspected);
+    assert.deepEqual(
+      selected.map((s) => s.filename),
+      ['w1440-top.jpg', 'w390-top.jpg', 'w1440-scroll-03.jpg', 'w1440-scroll-05.jpg']
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('OpenRouter HTTP 401/403 and unreachable host errors return clean actionable messages', async () => {
+  const mock401 = async () => ({
+    ok: false,
+    status: 401,
+    headers: new Map(),
+    text: async () => '{"error":{"message":"User not found.","code":401}}',
+  });
+  await assert.rejects(
+    () =>
+      callOpenRouterVision({
+        model: 'anthropic/claude-sonnet-5.5',
+        system: 'sys',
+        userText: 'user',
+        encodedImages: [],
+        env: { OPENROUTER_API_KEY: 'invalid-key' },
+        fetchImpl: mock401,
+      }),
+    /OpenRouter authentication failed \(HTTP 401\): invalid or revoked OPENROUTER_API_KEY/
+  );
+
+  const refused = formatNavigationError(
+    'http://127.0.0.1:41999/',
+    'file:///Users/dev/assets/audit.mjs:2579\nError: Navigation failed for http://127.0.0.1:41999/: net::ERR_CONNECTION_REFUSED'
+  );
+  assert.equal(refused, 'Could not connect to http://127.0.0.1:41999/ (ERR_CONNECTION_REFUSED) — is your dev server running?');
+  assert.equal(refused.includes('audit.mjs'), false);
+
+  const dnsErr = formatNavigationError('https://nope.invalid/', 'Audit error: Navigation failed for https://nope.invalid/: net::ERR_NAME_NOT_RESOLVED');
+  assert.match(dnsErr, /ERR_NAME_NOT_RESOLVED/);
+});
+
+test('v1.4.0 capture_status and capture_issues propagate into prompt summary and verdict warnings', () => {
+  const blockedAudit = {
+    url: 'https://example.com/',
+    profile: 'calibrate',
+    scope: 'page',
+    status: 'HARD_FAIL',
+    captureStatus: 'blocked',
+    captureIssues: ['Target blocked automated capture at 1440px (HTTP 403 + bot-protection interstitial); audit reflects the interstitial/error page, not the live site.'],
+    gates: [],
+    warnings: ['Target blocked automated capture at 1440px (HTTP 403 + bot-protection interstitial); audit reflects the interstitial/error page, not the live site.'],
+    widths: [{ viewportWidth: 1440, httpStatus: 403, captureIntegrity: { botChallenge: true, botSignals: ['access_denied_text'] } }],
+  };
+
+  const summary = summarizeAuditForPrompt(blockedAudit, { redactUrl: true });
+  assert.equal(summary.captureStatus, 'blocked');
+  assert.equal(summary.captureIssues.length, 1);
+  assert.equal(summary.widths[0].httpStatus, 403);
+
+  const verdict = buildAuditVerdict({
+    url: 'https://example.com/',
+    auditReport: blockedAudit,
+    brandRules: { active: false },
+    evaluation: {
+      overall_score: 3.49,
+      pillars: { design: 3.2, usability: 4.0, creativity: 2.5, content: 4.5 },
+      dev_criteria: {},
+      summary: 'Blocked page.',
+      brand_violations: [],
+      top_defects: [],
+    },
+    threshold: 6.46,
+    warnings: [],
+  });
+  assert.equal(verdict.capture_status, 'blocked');
+  assert.equal(verdict.capture_issues.length, 1);
+  assert.ok(verdict.warnings.some((w) => /blocked automated capture/i.test(w)));
+});
+
+

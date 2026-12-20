@@ -1,0 +1,63 @@
+{
+  "name": "getbrandon",
+  "version": "0.4.0",
+  "description": "The design gate for coding agents — open, free, BYOK MCP server and CLI PR gate for deterministic launch gates, calibrated visual audits, and brandon.md / DESIGN.md enforcement.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "author": "gbo-studio <hello@getbrandon.io> (https://getbrandon.io)",
+  "homepage": "https://getbrandon.io",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/gbo-studio/brandon-mcp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/gbo-studio/brandon-mcp/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "design-gate",
+    "design-md",
+    "anti-slop",
+    "design-critic",
+    "visual-testing",
+    "accessibility",
+    "wcag",
+    "frontend",
+    "ai",
+    "claude-code",
+    "cursor",
+    "pr-gate",
+    "ci-cd",
+    "design-system",
+    "brandon"
+  ],
+  "bin": {
+    "getbrandon": "./bin/brandon-mcp.mjs",
+    "brandon-mcp": "./bin/brandon-mcp.mjs"
+  },
+  "exports": {
+    ".": "./src/tools.mjs",
+    "./server": "./src/mcp-server.mjs",
+    "./cli": "./src/cli.mjs",
+    "./install": "./src/install.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "assets/",
+    "docs/",
+    "examples/",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node ./bin/brandon-mcp.mjs serve",
+    "test": "node --test ./test/*.test.mjs"
+  }
+}

@@ -1,0 +1,575 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  DEFAULT_LEGAL,
+  DEFAULT_MAX_BLOCKERS,
+  DEFAULT_MAX_DESKTOP_FRAMES,
+  DEFAULT_MAX_MOBILE_FRAMES,
+  DEFAULT_MODEL,
+  DEFAULT_REASONING_EFFORT,
+  DEFAULT_REGION,
+  DEFAULT_THRESHOLD,
+  DEFAULT_TIMEOUT_MS,
+  DEFAULT_WIDTHS,
+  ENSEMBLE_MODELS,
+  FALLBACK_PRICING_PER_M,
+} from './constants.mjs';
+import {
+  encodeImageAsDataUrl,
+  inspectEvidenceDir,
+  selectEvidenceImages,
+  summarizeAuditForPrompt,
+} from './evidence.mjs';
+import { callOpenRouterVision, simulateDryRunVision } from './openrouter.mjs';
+import { formatPublicPath } from './paths.mjs';
+import { buildBrandonCriticPrompts, parseCriticResponse } from './prompts.mjs';
+import { discoverBrandRules, initRules } from './rules.mjs';
+import {
+  cleanupTempEvidenceDir,
+  createTempEvidenceDir,
+  runBundledAudit,
+} from './runner.mjs';
+import {
+  aggregateEnsembleEvaluations,
+  buildAuditVerdict,
+  buildBlockers,
+  mapAuditGates,
+} from './verdict.mjs';
+
+/**
+ * Exact 3 MCP tool definitions exposed by getbrandon.
+ */
+export const MCP_TOOLS = [
+  {
+    name: 'brandon_gates',
+    description:
+      'Run fast, deterministic browser Launch Gates via headless Chrome with ZERO API key required. Checks horizontal overflow, uncaught JS exceptions, WCAG AA contrast, broken images, missing alt, unloaded webfonts, joined screen-reader words, reduced-motion and no-JS visibility, and unfinished copy (Lorem ipsum, TODO, href="#"). Works on http://localhost:* and https://*.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: {
+          type: 'string',
+          description: 'Target http:// or https:// URL to check (e.g. http://localhost:3000).',
+        },
+        widths: {
+          type: 'array',
+          items: { type: 'integer', minimum: 240, maximum: 4096 },
+          description: 'Viewport widths in pixels (default: [1440, 390]).',
+        },
+        region: {
+          type: 'string',
+          enum: ['eu', 'none'],
+          description: 'Privacy consent region mode for --site checks (default: "eu").',
+        },
+        site: {
+          type: 'boolean',
+          description: 'Also run site-wide gates: 404 status, privacy/imprint, robots.txt, sitemap, og:image, and pre-consent trackers (default: false).',
+        },
+        legal: {
+          type: 'string',
+          enum: ['auto', 'de', 'none'],
+          description: 'Legal page requirement when site=true (default: "auto").',
+        },
+        require_webfonts: {
+          type: 'boolean',
+          description: 'Fail if no custom webfont loads (default: false).',
+        },
+        max_blockers: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 20,
+          description: 'Maximum blockers to return (default: 5).',
+        },
+        timeout_ms: {
+          type: 'integer',
+          minimum: 2000,
+          maximum: 120000,
+          description: 'Per-navigation timeout in milliseconds (default: 25000).',
+        },
+        chrome_path: {
+          type: 'string',
+          description: 'Optional explicit path to Chrome/Chromium binary.',
+        },
+      },
+      required: ['url'],
+      additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+  },
+  {
+    name: 'brandon_audit',
+    description:
+      'Run a full Brandon acceptance audit: headless Chrome launch gates + desktop/mobile scroll filmstrips + calibrated Awwwards-jury vision critic (via BYOK OPENROUTER_API_KEY) + native team brandon.md and full DESIGN.md (Refero.design, Google Stitch, awesome-design-md) rule enforcement (32k budget with smart section preservation, Do/Don\'t mapping, viewport and Only for: page-type scoping). Returns PASS or FIX with a prioritized, strictly capped blockers list (default max 5) and loop_guidance.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: {
+          type: 'string',
+          description: 'Target http:// or https:// URL to audit.',
+        },
+        rules_path: {
+          type: 'string',
+          description:
+            'Optional explicit path to a team brand/design-system rules file (brandon.md or full DESIGN.md from Refero.design, Google Stitch, awesome-design-md, or custom specs; 32k-char budget with smart section preservation). When omitted, auto-discovers ./brandon.md, ./.brandon/rules.md, or ./DESIGN.md relative to cwd.',
+        },
+        cwd: {
+          type: 'string',
+          description: 'Working directory for rules auto-discovery and relative paths (defaults to server cwd).',
+        },
+        model: {
+          type: 'string',
+          description:
+            'OpenRouter model ID override (precedence: model param -> BRANDON_MODEL env -> anthropic/claude-sonnet-5.5).',
+        },
+        ensemble: {
+          type: 'boolean',
+          description:
+            'Run the 3-model calibrated ensemble (claude-sonnet-5.5, gemini-4-neon, gpt-6.2-sol) and average scores (default: false).',
+        },
+        threshold: {
+          type: 'number',
+          minimum: 1,
+          maximum: 10,
+          description: 'Minimum weighted score required for PASS (default: 6.46).',
+        },
+        max_blockers: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 20,
+          description: 'Strict upper cap on returned blockers (default: 5).',
+        },
+        widths: {
+          type: 'array',
+          items: { type: 'integer', minimum: 240, maximum: 4096 },
+          description: 'Viewport widths in pixels (default: [1440, 390]).',
+        },
+        region: {
+          type: 'string',
+          enum: ['eu', 'none'],
+          description: 'Privacy consent region mode (default: "eu").',
+        },
+        site: {
+          type: 'boolean',
+          description: 'Include site-wide launch gates (default: false).',
+        },
+        legal: {
+          type: 'string',
+          enum: ['auto', 'de', 'none'],
+          description: 'Legal page check mode when site=true (default: "auto").',
+        },
+        require_webfonts: {
+          type: 'boolean',
+          description: 'Fail if no custom webfont loads (default: false).',
+        },
+        max_desktop_frames: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 12,
+          description: 'Max desktop scroll filmstrip frames sent to vision critic (default: 5).',
+        },
+        max_mobile_frames: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 8,
+          description: 'Max mobile scroll filmstrip frames sent to vision critic (default: 3).',
+        },
+        reasoning_effort: {
+          type: 'string',
+          enum: ['low', 'medium', 'high', 'none'],
+          description: 'Optional OpenRouter reasoning effort (default: "low"; pass "none" to disable).',
+        },
+        dry_run: {
+          type: 'boolean',
+          description:
+            'Run real headless Chrome capture and gates, then simulate the vision critic locally at zero API cost (default: false).',
+        },
+        keep_evidence_dir: {
+          type: 'string',
+          description:
+            'Optional directory path to preserve captured screenshots and audit.json. When omitted, temporary evidence in os.tmpdir() is automatically deleted.',
+        },
+        timeout_ms: {
+          type: 'integer',
+          minimum: 2000,
+          maximum: 120000,
+          description: 'Per-navigation timeout in milliseconds (default: 25000).',
+        },
+        chrome_path: {
+          type: 'string',
+          description: 'Optional explicit path to Chrome/Chromium binary.',
+        },
+      },
+      required: ['url'],
+      additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+  },
+  {
+    name: 'brandon_init_rules',
+    description:
+      'Scaffold a starter B2B-grade brandon.md design-system contract (<10k chars) with Enforcement Levels (MUST/NEVER, viewport and Only for: page-type scoping), Essentials, Color & Typography token tables, Layout/Surfaces/Elevation, Section Recipes (Observed/Transfer/Build/Avoid), Forbidden AI-Slop & Hard Do\'s/Don\'ts, Copy Voice, and Motion/Responsive/Unknown. Refuses to overwrite an existing file unless overwrite=true.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        dir: {
+          type: 'string',
+          description: 'Target directory where brandon.md will be created (defaults to cwd).',
+        },
+        overwrite: {
+          type: 'boolean',
+          description: 'Allow replacing an existing brandon.md (default: false).',
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+  },
+];
+
+export async function runInitRules(args = {}) {
+  return initRules({
+    dir: args.dir || process.cwd(),
+    overwrite: Boolean(args.overwrite),
+  });
+}
+
+export async function runGates(args = {}) {
+  const maxBlockers = Number.isFinite(Number(args.max_blockers))
+    ? Math.max(1, Math.min(20, Math.round(Number(args.max_blockers))))
+    : DEFAULT_MAX_BLOCKERS;
+
+  const { report, durationMs, widths } = await runBundledAudit({
+    url: args.url,
+    widths: args.widths ?? DEFAULT_WIDTHS,
+    region: args.region ?? DEFAULT_REGION,
+    site: Boolean(args.site),
+    legal: args.legal ?? DEFAULT_LEGAL,
+    requireWebfonts: Boolean(args.require_webfonts),
+    evidenceDir: null,
+    timeoutMs: args.timeout_ms ?? DEFAULT_TIMEOUT_MS,
+    chromePath: args.chrome_path ?? null,
+  });
+
+  const gatesFailed = mapAuditGates(report);
+  const verdict = gatesFailed.length === 0 ? 'PASS' : 'FIX';
+  const blockers =
+    verdict === 'FIX'
+      ? buildBlockers({ gatesFailed, maxBlockers })
+      : [];
+
+  const wpo = report.dev?.wpo || {};
+  const markup = report.dev?.markup || {};
+
+  return {
+    verdict,
+    url: report.url,
+    scope: report.scope,
+    status: report.status,
+    capture_status: report.captureStatus || 'ok',
+    capture_issues: Array.isArray(report.captureIssues) ? report.captureIssues : [],
+    widths,
+    gates_failed: gatesFailed,
+    blockers,
+    anti_slop_2026: report.fingerprint?.antiSlop2026 ?? null,
+    defects_count: Array.isArray(report.defects) ? report.defects.length : 0,
+    defects_sample: (report.defects || []).slice(0, 12),
+    metrics: {
+      doc_lang: report.docLang || '',
+      h1_to_body_ratio: report.h1ToBodyRatioDesktop ?? 0,
+      has_skip_link: Boolean(report.hasSkipLink),
+      loaded_fonts: report.loadedFonts || [],
+      unloaded_webfonts: report.unloadedWebFonts || [],
+      lcp_ms: wpo.lcp ?? null,
+      cls: wpo.clsSession ?? null,
+      tbt_ms: wpo.tbt ?? null,
+      initial_kb: wpo.network?.initialKB ?? null,
+      console_errors: markup.consoleErrors ?? 0,
+      pending_assets: report.pendingAssetCount ?? 0,
+    },
+    warnings: report.warnings || [],
+    loop_guidance:
+      verdict === 'PASS'
+        ? 'All deterministic Launch Gates passed. Run brandon_audit for calibrated visual and brand-rule evaluation.'
+        : `FIX required. Resolve ONLY the ${blockers.length} failed launch gate(s) listed in blockers and re-run brandon_gates (at most 2 fix iterations).`,
+    duration_ms: durationMs,
+  };
+}
+
+export function resolveModelsForAudit({ model, ensemble, env = process.env } = {}) {
+  if (ensemble) return [...ENSEMBLE_MODELS];
+  const explicit = typeof model === 'string' && model.trim() ? model.trim() : null;
+  const fromEnv =
+    typeof env?.BRANDON_MODEL === 'string' && env.BRANDON_MODEL.trim()
+      ? env.BRANDON_MODEL.trim()
+      : null;
+  return [explicit || fromEnv || DEFAULT_MODEL];
+}
+
+export async function runAudit(args = {}, { env = process.env, fetchImpl = globalThis.fetch } = {}) {
+  const cwd = path.resolve(String(args.cwd || process.cwd()));
+  const dryRun = Boolean(args.dry_run);
+  const ensemble = Boolean(args.ensemble);
+  const threshold = Number.isFinite(Number(args.threshold))
+    ? Number(args.threshold)
+    : DEFAULT_THRESHOLD;
+  const maxBlockers = Number.isFinite(Number(args.max_blockers))
+    ? Math.max(1, Math.min(20, Math.round(Number(args.max_blockers))))
+    : DEFAULT_MAX_BLOCKERS;
+  const maxDesktopFrames = Number.isFinite(Number(args.max_desktop_frames))
+    ? Math.max(0, Math.round(Number(args.max_desktop_frames)))
+    : DEFAULT_MAX_DESKTOP_FRAMES;
+  const maxMobileFrames = Number.isFinite(Number(args.max_mobile_frames))
+    ? Math.max(0, Math.round(Number(args.max_mobile_frames)))
+    : DEFAULT_MAX_MOBILE_FRAMES;
+
+  const reasoningEffortRaw = args.reasoning_effort ?? DEFAULT_REASONING_EFFORT;
+  const reasoningEffort =
+    reasoningEffortRaw && String(reasoningEffortRaw).toLowerCase() !== 'none'
+      ? String(reasoningEffortRaw)
+      : null;
+
+  // Discover or load team brand rules before launching Chrome so invalid explicit paths fail fast
+  const brandRules = discoverBrandRules({
+    rulesPath: args.rules_path || null,
+    cwd,
+  });
+
+  // Fail fast when live API mode lacks OPENROUTER_API_KEY so we don't waste Chrome capture time
+  if (!dryRun && !(typeof env?.OPENROUTER_API_KEY === 'string' && env.OPENROUTER_API_KEY.trim())) {
+    throw new Error(
+      'OPENROUTER_API_KEY is not set. Export OPENROUTER_API_KEY in your environment, use brandon_gates for zero-key launch gates, or pass dry_run: true (--dry-run).'
+    );
+  }
+
+  const keepEvidencePath =
+    typeof args.keep_evidence_dir === 'string' && args.keep_evidence_dir.trim()
+      ? path.isAbsolute(args.keep_evidence_dir.trim())
+        ? args.keep_evidence_dir.trim()
+        : path.resolve(cwd, args.keep_evidence_dir.trim())
+      : null;
+
+  const evidenceDir = keepEvidencePath || createTempEvidenceDir('brandon-mcp-');
+  const isTempDir = !keepEvidencePath;
+
+  const startedAt = Date.now();
+  const warnings = [];
+
+  try {
+    const { report: auditReport } = await runBundledAudit({
+      url: args.url,
+      widths: args.widths ?? DEFAULT_WIDTHS,
+      region: args.region ?? DEFAULT_REGION,
+      site: Boolean(args.site),
+      legal: args.legal ?? DEFAULT_LEGAL,
+      requireWebfonts: Boolean(args.require_webfonts),
+      evidenceDir,
+      timeoutMs: args.timeout_ms ?? DEFAULT_TIMEOUT_MS,
+      chromePath: args.chrome_path ?? null,
+    });
+
+    if (keepEvidencePath) {
+      const publicEvidenceDir = formatPublicPath(keepEvidencePath, { cwd });
+      const persistedReport =
+        auditReport?.evidence && typeof auditReport.evidence === 'object'
+          ? {
+              ...auditReport,
+              evidence: {
+                ...auditReport.evidence,
+                dir: publicEvidenceDir,
+              },
+            }
+          : auditReport;
+      fs.writeFileSync(
+        path.join(evidenceDir, 'audit.json'),
+        JSON.stringify(persistedReport, null, 2),
+        'utf8'
+      );
+    }
+
+    const inspected = inspectEvidenceDir(evidenceDir, auditReport);
+    const selectedImages = selectEvidenceImages(inspected, {
+      maxDesktopFrames,
+      maxMobileFrames,
+    });
+
+    if (selectedImages.length === 0) {
+      throw new Error(
+        `No screenshots were captured for ${auditReport.url}. Confirm the page renders cleanly in headless Chrome.`
+      );
+    }
+
+    const encodedImages = selectedImages.map((img) => ({
+      ...img,
+      dataUrl: encodeImageAsDataUrl(img.absPath),
+    }));
+    const allowedFilenames = encodedImages.map((i) => i.filename);
+    const auditSummary = summarizeAuditForPrompt(auditReport, { redactUrl: true });
+    const { system, userText } = buildBrandonCriticPrompts({
+      images: encodedImages,
+      auditSummary,
+      brandRules,
+    });
+
+    const models = resolveModelsForAudit({ model: args.model, ensemble, env });
+
+    const calls = await Promise.allSettled(
+      models.map(async (modelId) => {
+        const callModel = (extraText = '') => dryRun
+          ? simulateDryRunVision({
+              model: modelId,
+              encodedImages,
+              auditSummary,
+              brandRules,
+              system,
+              userText,
+              fallbackPricing: FALLBACK_PRICING_PER_M,
+            })
+          : callOpenRouterVision({
+              model: modelId,
+              system,
+              userText: userText + extraText,
+              encodedImages,
+              reasoningEffort,
+              fallbackPricing: FALLBACK_PRICING_PER_M,
+              env,
+              fetchImpl,
+            });
+        let res = await callModel();
+        let parsed;
+        try {
+          parsed = parseCriticResponse(res.rawText, allowedFilenames, { auditSummary });
+        } catch (err) {
+          if (dryRun) throw err;
+          // One structured retry when a model returns malformed or truncated JSON.
+          const retry = await callModel(
+            `\n\nYour previous answer was not valid JSON (${err.message}). Return ONLY one complete, valid JSON object matching the schema: no prose, no markdown fences, no comments, no trailing commas.`
+          );
+          parsed = parseCriticResponse(retry.rawText, allowedFilenames, { auditSummary });
+          res = { ...retry, usage: mergeUsage(res.usage, retry.usage) };
+        }
+        return { modelId, res, parsed };
+      })
+    );
+
+    const successes = [];
+    const failures = [];
+    for (let i = 0; i < calls.length; i++) {
+      const outcome = calls[i];
+      if (outcome.status === 'fulfilled') {
+        successes.push(outcome.value);
+      } else {
+        failures.push({ modelId: models[i], reason: outcome.reason?.message || String(outcome.reason) });
+      }
+    }
+
+    if (successes.length === 0) {
+      const details = failures.map((f) => `${f.modelId}: ${f.reason}`).join('; ');
+      throw new Error(`Vision critic evaluation failed: ${details}`);
+    }
+
+    if (failures.length > 0) {
+      for (const f of failures) {
+        warnings.push(`Ensemble model ${f.modelId} failed and was excluded: ${f.reason}`);
+      }
+    }
+
+    const evaluation = aggregateEnsembleEvaluations(successes.map((s) => s.parsed));
+
+    let promptTokens = 0;
+    let completionTokens = 0;
+    let totalCostUsd = 0;
+    let hasKnownCost = false;
+    for (const s of successes) {
+      promptTokens += s.res.usage.promptTokens || 0;
+      completionTokens += s.res.usage.completionTokens || 0;
+      if (s.res.usage.costUsd !== null && Number.isFinite(s.res.usage.costUsd)) {
+        totalCostUsd += s.res.usage.costUsd;
+        hasKnownCost = true;
+      }
+    }
+
+    const usage = {
+      models: successes.map((s) => s.modelId),
+      per_model: successes.map((s) => ({
+        model: s.modelId,
+        score: s.parsed.overall_score,
+        art_direction_band: s.parsed.art_direction_band ?? null,
+        band_adjustment: s.parsed.band_adjustment ?? 0,
+        art_direction_markers: s.parsed.art_direction_markers ?? null,
+      })),
+      prompt_tokens: promptTokens,
+      completion_tokens: completionTokens,
+      cost_usd: hasKnownCost ? Number(totalCostUsd.toFixed(6)) : null,
+      latency_ms: Date.now() - startedAt,
+    };
+
+    const evidenceMeta = {
+      kept: Boolean(keepEvidencePath),
+      dir: keepEvidencePath ? formatPublicPath(keepEvidencePath, { cwd }) : null,
+      frames_analyzed: allowedFilenames,
+    };
+
+    return buildAuditVerdict({
+      url: auditReport.url,
+      auditReport,
+      evaluation,
+      brandRules,
+      cwd,
+      threshold,
+      maxBlockers,
+      usage,
+      evidence: evidenceMeta,
+      dryRun,
+      warnings,
+    });
+  } finally {
+    if (isTempDir) {
+      cleanupTempEvidenceDir(evidenceDir);
+    }
+  }
+}
+
+export async function dispatchToolCall(name, args = {}, ctx = {}) {
+  switch (name) {
+    case 'brandon_gates':
+      return await runGates(args);
+    case 'brandon_audit':
+      return await runAudit(args, ctx);
+    case 'brandon_init_rules':
+      return await runInitRules(args);
+    default: {
+      const err = new Error(`Unknown tool: ${name}`);
+      err.code = 'UNKNOWN_TOOL';
+      throw err;
+    }
+  }
+}
+
+function mergeUsage(a = {}, b = {}) {
+  const sum = (x, y) => (Number(x) || 0) + (Number(y) || 0);
+  const cost =
+    Number.isFinite(a?.costUsd) || Number.isFinite(b?.costUsd)
+      ? sum(a?.costUsd, b?.costUsd)
+      : null;
+  return {
+    ...b,
+    promptTokens: sum(a?.promptTokens, b?.promptTokens),
+    completionTokens: sum(a?.completionTokens, b?.completionTokens),
+    costUsd: cost,
+  };
+}

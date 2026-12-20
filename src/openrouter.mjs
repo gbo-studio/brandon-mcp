@@ -1,0 +1,479 @@
+/**
+ * Zero-dependency OpenRouter vision chat-completions client (BYOK).
+ * - Reads OPENROUTER_API_KEY strictly from process.env (never logged or persisted).
+ * - Multimodal image_url content blocks (detail: "high").
+ * - Exponential backoff + Retry-After handling for 429 / 5xx and transient network errors.
+ * - Automatic HTTP-400 fallbacks when a provider rejects response_format, temperature, or reasoning.
+ * - Token & USD cost accounting (native OpenRouter usage.cost + fallback pricing table).
+ * - Deterministic dry_run simulator for zero-cost testing.
+ */
+
+import { FALLBACK_PRICING_PER_M } from './constants.mjs';
+import { EFFECT_CHECKS_CATALOG, deriveJuryBand } from './prompts.mjs';
+
+const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function resolveOpenRouterApiKey({ env = process.env } = {}) {
+  const raw = typeof env?.OPENROUTER_API_KEY === 'string' ? env.OPENROUTER_API_KEY.trim() : '';
+  return raw || null;
+}
+
+export function estimateCostUsd({
+  model,
+  promptTokens,
+  completionTokens,
+  nativeCost,
+  fallbackPricing = FALLBACK_PRICING_PER_M,
+}) {
+  if (
+    nativeCost !== null &&
+    nativeCost !== undefined &&
+    nativeCost !== '' &&
+    Number.isFinite(Number(nativeCost)) &&
+    Number(nativeCost) >= 0
+  ) {
+    return { costUsd: Number(Number(nativeCost).toFixed(6)), costSource: 'openrouter' };
+  }
+  const rate = fallbackPricing?.[model];
+  if (rate && Number.isFinite(promptTokens) && Number.isFinite(completionTokens)) {
+    const usd =
+      (promptTokens / 1_000_000) * (rate.input || 0) +
+      (completionTokens / 1_000_000) * (rate.output || 0);
+    return { costUsd: Number(usd.toFixed(6)), costSource: 'estimated' };
+  }
+  return { costUsd: null, costSource: 'unknown' };
+}
+
+export function buildMultimodalMessages({ system, userText, encodedImages }) {
+  const userContent = [{ type: 'text', text: userText }];
+  for (const img of encodedImages) {
+    userContent.push({
+      type: 'image_url',
+      image_url: {
+        url: img.dataUrl,
+        detail: 'high',
+      },
+    });
+  }
+  return [
+    { role: 'system', content: system },
+    { role: 'user', content: userContent },
+  ];
+}
+
+export function buildOpenRouterPayload({
+  model,
+  messages,
+  maxTokens = 4096,
+  temperature = null,
+  reasoningEffort = null,
+  useJsonResponseFormat = true,
+}) {
+  const payload = {
+    model,
+    max_tokens: maxTokens,
+    messages,
+    usage: { include: true },
+  };
+  if (temperature != null && typeof temperature === 'number' && Number.isFinite(temperature)) {
+    payload.temperature = temperature;
+  }
+  if (typeof reasoningEffort === 'string' && reasoningEffort.trim()) {
+    payload.reasoning = { effort: reasoningEffort.trim() };
+  }
+  if (useJsonResponseFormat) {
+    payload.response_format = { type: 'json_object' };
+  }
+  return payload;
+}
+
+export async function callOpenRouterVision({
+  model,
+  system,
+  userText,
+  encodedImages,
+  temperature = null,
+  reasoningEffort = null,
+  maxTokens = 4096,
+  timeoutMs = 120000,
+  maxRetries = 3,
+  fallbackPricing = FALLBACK_PRICING_PER_M,
+  env = process.env,
+  fetchImpl = globalThis.fetch,
+}) {
+  const apiKey = resolveOpenRouterApiKey({ env });
+  if (!apiKey) {
+    throw new Error(
+      'OPENROUTER_API_KEY is not set. Set OPENROUTER_API_KEY in your environment, run brandon_gates for zero-key checks, or pass dry_run: true (--dry-run).'
+    );
+  }
+
+  const messages = buildMultimodalMessages({ system, userText, encodedImages });
+  let useJsonResponseFormat = true;
+  let activeTemperature =
+    temperature != null && typeof temperature === 'number' && Number.isFinite(temperature)
+      ? temperature
+      : null;
+  let activeReasoningEffort =
+    typeof reasoningEffort === 'string' && reasoningEffort.trim() ? reasoningEffort.trim() : null;
+  let transientAttempt = 0;
+
+  while (true) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      const payload = buildOpenRouterPayload({
+        model,
+        messages,
+        maxTokens,
+        temperature: activeTemperature,
+        reasoningEffort: activeReasoningEffort,
+        useJsonResponseFormat,
+      });
+
+      const startedAt = Date.now();
+      const res = await fetchImpl(OPENROUTER_URL, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+          'HTTP-Referer': 'https://getbrandon.io',
+          'X-Title': 'Brandon MCP Critic',
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+
+      const latencyMs = Date.now() - startedAt;
+      const text = await res.text();
+      clearTimeout(timer);
+
+      if (res.status === 400) {
+        let stripped = false;
+        if (useJsonResponseFormat && /response_format|json_object/i.test(text)) {
+          useJsonResponseFormat = false;
+          stripped = true;
+        }
+        if (activeTemperature !== null && /temperature/i.test(text)) {
+          activeTemperature = null;
+          stripped = true;
+        }
+        if (activeReasoningEffort !== null && /reasoning/i.test(text)) {
+          activeReasoningEffort = null;
+          stripped = true;
+        }
+        if (stripped) continue;
+      }
+
+      if (res.status === 429 || res.status >= 500) {
+        const retryAfterSec = Number(res.headers?.get?.('retry-after'));
+        const baseBackoff =
+          Number.isFinite(retryAfterSec) && retryAfterSec > 0
+            ? retryAfterSec * 1000
+            : Math.min(30000, 1500 * 2 ** transientAttempt);
+        const jitter = Math.round(Math.random() * 400);
+        const err = new Error(`OpenRouter HTTP ${res.status}: ${text.slice(0, 300)}`);
+        if (transientAttempt < maxRetries) {
+          transientAttempt++;
+          await sleep(baseBackoff + jitter);
+          continue;
+        }
+        throw err;
+      }
+
+      if (res.status === 401 || res.status === 403) {
+        throw new Error(
+          `OpenRouter authentication failed (HTTP ${res.status}): invalid or revoked OPENROUTER_API_KEY. Verify your key at https://openrouter.ai/keys`
+        );
+      }
+
+      if (!res.ok) {
+        throw new Error(`OpenRouter HTTP ${res.status}: ${text.slice(0, 400)}`);
+      }
+
+      const json = JSON.parse(text);
+      const choice = json?.choices?.[0];
+      let content = choice?.message?.content;
+      if (Array.isArray(content)) {
+        content = content
+          .map((part) => (typeof part === 'string' ? part : part?.text || ''))
+          .join('\n');
+      }
+      if (typeof content !== 'string' || !content.trim()) {
+        const finishReason = choice?.finish_reason ? ` (finish_reason=${choice.finish_reason})` : '';
+        throw new Error(`OpenRouter returned empty message content${finishReason}`);
+      }
+
+      const usage = json?.usage || {};
+      const promptTokens = Number(usage.prompt_tokens ?? 0);
+      const completionTokens = Number(usage.completion_tokens ?? 0);
+      const totalTokens = Number(usage.total_tokens ?? promptTokens + completionTokens);
+      const nativeCost = usage.cost ?? usage.total_cost ?? null;
+      const { costUsd, costSource } = estimateCostUsd({
+        model,
+        promptTokens,
+        completionTokens,
+        nativeCost,
+        fallbackPricing,
+      });
+
+      return {
+        model,
+        rawText: content,
+        latencyMs,
+        usage: {
+          promptTokens,
+          completionTokens,
+          totalTokens,
+          costUsd,
+          costSource,
+        },
+      };
+    } catch (err) {
+      clearTimeout(timer);
+      const isTransient =
+        err.name === 'AbortError' ||
+        /fetch failed|ECONNRESET|ETIMEDOUT|socket/i.test(err.message || '');
+      if (isTransient && transientAttempt < maxRetries) {
+        transientAttempt++;
+        await sleep(1500 * 2 ** (transientAttempt - 1));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+/**
+ * Evaluates measurable brand rules deterministically during dry_run so tests and CI
+ * pipelines can verify brandon.md enforcement at zero API cost.
+ */
+export function checkDeterministicBrandRules(brandRules, auditSummary, primaryScreen) {
+  if (!brandRules?.active || !brandRules?.content) return [];
+  const violations = [];
+  const lines = brandRules.content.split(/\r?\n/);
+  const fp = auditSummary?.fingerprint || {};
+  const paletteUpper = (fp.palette || []).map((c) => String(c).toUpperCase());
+  const gateIds = new Set((auditSummary?.gates || []).map((g) => g.id));
+  let inExceptionsSection = false;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const headingMatch = line.match(/^#{2,6}\s+(.+)$/);
+    if (headingMatch) {
+      inExceptionsSection = /\b(exceptions?|sign-?offs?|allow(?:list|ed)?)\b/i.test(headingMatch[1]);
+      continue;
+    }
+    if (line.startsWith('#') || inExceptionsSection) continue;
+    if (/^[-*]?\s*(?:\*\*)?(?:ALLOW|EXCEPTION)\b/i.test(line)) continue;
+    const isStrict = /\b(NEVER|MUST|FORBIDDEN)\b/i.test(line);
+    if (!isStrict) continue;
+
+    // Detect explicitly banned hex colors present in audit fingerprint palette.
+    // Only inspect the slice starting at NEVER/FORBIDDEN and stop before any positive MUST/ALLOW clause
+    // so lines like "MUST use #F7F8FA — NEVER use #0D0A1A" never flag the approved color.
+    const banMatch = line.match(/\b(NEVER|FORBIDDEN)\b/i);
+    if (banMatch) {
+      const afterBan = line.slice(banMatch.index);
+      const positiveClause = afterBan.search(/\b(MUST|ALLOW|APPROVED|INSTEAD\s+USE)\b/i);
+      const bannedSlice = positiveClause > 0 ? afterBan.slice(0, positiveClause) : afterBan;
+      const hexMatches = [...bannedSlice.matchAll(/#[0-9A-Fa-f]{6}\b/g)].map((m) => m[0].toUpperCase());
+      for (const hex of hexMatches) {
+        if (paletteUpper.includes(hex)) {
+          violations.push({
+            severity: 'critical',
+            rule: line.replace(/^[-*]\s*/, ''),
+            screen: primaryScreen,
+            observation: `Forbidden palette color ${hex} detected in page fingerprint (${paletteUpper.join(', ')}).`,
+            fix: `Replace ${hex} in your CSS tokens with an approved palette color from ${brandRules.filename}.`,
+          });
+        }
+      }
+    }
+
+    // Detect forbidden heavy drop shadows when audit measured heavyShadowCount > 0
+    if (/\b(NEVER|FORBIDDEN)\b.*shadow/i.test(line) && Number(fp.heavyShadowCount || 0) > 0) {
+      violations.push({
+        severity: 'critical',
+        rule: line.replace(/^[-*]\s*/, ''),
+        screen: primaryScreen,
+        observation: `Detected ${fp.heavyShadowCount} heavy drop shadow(s) on rendered elements.`,
+        fix: 'Remove blurred box-shadow values and replace with flat hairline borders per your brand rules.',
+      });
+    }
+
+    // Detect forbidden gradient text when audit measured gradientTextCount > 0
+    if (/\b(NEVER|FORBIDDEN)\b.*gradient/i.test(line) && Number(fp.gradientTextCount || 0) > 0) {
+      violations.push({
+        severity: 'critical',
+        rule: line.replace(/^[-*]\s*/, ''),
+        screen: primaryScreen,
+        observation: `Detected ${fp.gradientTextCount} gradient-clipped text element(s).`,
+        fix: 'Remove background-clip: text gradients and style headlines with solid brand ink tokens.',
+      });
+    }
+
+    // Detect placeholder/unfinished rule paired with unfinished launch gate
+    if (/\b(NEVER|FORBIDDEN)\b.*(lorem|placeholder|href="#")/i.test(line) && gateIds.has('unfinished')) {
+      violations.push({
+        severity: 'critical',
+        rule: line.replace(/^[-*]\s*/, ''),
+        screen: primaryScreen,
+        observation: 'Placeholder copy or href="#" links were detected on the rendered page.',
+        fix: 'Replace all placeholder text and href="#" links with real copy and working destinations.',
+      });
+    }
+  }
+
+  // Deduplicate by observation
+  const seen = new Set();
+  return violations.filter((v) => {
+    const key = `${v.rule}|${v.observation}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+/**
+ * Deterministic zero-cost simulator for `dry_run: true`.
+ * Reflects real audit.mjs launch gates, defects, and measurable brandon.md violations.
+ */
+export function simulateDryRunVision({
+  model,
+  encodedImages,
+  auditSummary,
+  brandRules = null,
+  system = '',
+  userText = '',
+  fallbackPricing = FALLBACK_PRICING_PER_M,
+}) {
+  const primaryScreen = encodedImages[0]?.filename || 'w1440-top.jpg';
+  const mobileScreen =
+    encodedImages.find((i) => i.filename.startsWith('w390-'))?.filename || primaryScreen;
+
+  const failedGatesCount = Array.isArray(auditSummary?.gates) ? auditSummary.gates.length : 0;
+  const advisoryDefectsCount = Array.isArray(auditSummary?.defects) ? auditSummary.defects.length : 0;
+  const brandViolations = checkDeterministicBrandRules(brandRules, auditSummary, primaryScreen);
+  const criticalBrandCount = brandViolations.filter((v) => v.severity === 'critical').length;
+
+  // Deterministic score derived strictly from measured audit health
+  let base = 7.45;
+  base -= failedGatesCount * 0.9;
+  base -= criticalBrandCount * 0.6;
+  base -= Math.min(0.8, advisoryDefectsCount * 0.04);
+  if ((auditSummary?.h1ToBodyRatioDesktop ?? 0) >= 2.2) base += 0.15;
+  if (auditSummary?.hasSkipLink) base += 0.1;
+
+  // Small deterministic model offset so ensemble dry-run exercises averaging cleanly
+  const modelBias = model.includes('gemini') ? 0.1 : model.includes('gpt') ? -0.05 : 0;
+  base = Number(Math.min(8.6, Math.max(2.2, base + modelBias)).toFixed(2));
+
+  const pillars = {
+    design: Number(Math.min(9.0, Math.max(2.0, base + 0.1)).toFixed(1)),
+    usability: Number(Math.min(9.0, Math.max(2.0, base - (failedGatesCount > 0 ? 0.3 : 0))).toFixed(1)),
+    creativity: Number(Math.min(9.0, Math.max(2.0, base - 0.1)).toFixed(1)),
+    content: Number(Math.min(9.0, Math.max(2.0, base)).toFixed(1)),
+  };
+  const weighted = Number(
+    (
+      0.4 * pillars.design +
+      0.3 * pillars.usability +
+      0.2 * pillars.creativity +
+      0.1 * pillars.content
+    ).toFixed(2)
+  );
+
+  const checks = EFFECT_CHECKS_CATALOG.map((c) => {
+    let status = 'pass';
+    if (c.id === 1 && failedGatesCount > 0) status = 'fail';
+    else if (c.id === 11 && advisoryDefectsCount > 6) status = 'weak';
+    else if (weighted < 6.0 && c.id <= 4) status = 'weak';
+    return {
+      id: c.id,
+      name: c.name,
+      status,
+      evidence: `[DRY-RUN] Evaluated ${c.id === 7 ? mobileScreen : primaryScreen} using audit.mjs telemetry.`,
+    };
+  });
+
+  const topDefects = [];
+  if (failedGatesCount > 0) {
+    topDefects.push({
+      rank: 1,
+      severity: 'critical',
+      pillar: 'usability',
+      effect_check_id: 1,
+      evidence_screen: primaryScreen,
+      defect: `[DRY-RUN] Page failed ${failedGatesCount} deterministic launch gate(s), breaking finished presentation.`,
+      fix: 'Resolve every failing launch gate before running visual polish.',
+    });
+  }
+  if (advisoryDefectsCount > 0) {
+    const sample = auditSummary.defects[0];
+    topDefects.push({
+      rank: topDefects.length + 1,
+      severity: weighted < 6.46 ? 'major' : 'minor',
+      pillar: 'design',
+      effect_check_id: 11,
+      evidence_screen: mobileScreen,
+      defect: `[DRY-RUN] ${sample.criterion}: ${sample.message}`,
+      fix: 'Address the reported markup, spacing, or responsive detail in source templates.',
+    });
+  }
+  if (topDefects.length === 0) {
+    topDefects.push({
+      rank: 1,
+      severity: 'minor',
+      pillar: 'creativity',
+      effect_check_id: 10,
+      evidence_screen: primaryScreen,
+      defect: '[DRY-RUN] No critical defects detected; run without dry_run for live multimodal visual critique.',
+      fix: 'Set OPENROUTER_API_KEY and re-run brandon_audit without dry_run for full vision scoring.',
+    });
+  }
+
+  const payloadObj = {
+    inferred_core_decision: '[DRY-RUN] Deterministic local simulation using real Chrome audit.mjs evidence.',
+    effect_checks: checks,
+    pillars,
+    dev_criteria: {
+      functionality: pillars.usability,
+      semantics: pillars.usability,
+      standards: pillars.usability,
+      performance: base,
+      animation_tech: 7.0,
+      mobile: pillars.usability,
+    },
+    overall_score: weighted,
+    jury_band: deriveJuryBand(weighted),
+    summary: `[DRY-RUN] Simulated Brandon Critic evaluation via ${model} using real headless Chrome capture (no OpenRouter API call).`,
+    brand_violations: brandViolations,
+    top_defects: topDefects,
+  };
+
+  const rawText = JSON.stringify(payloadObj);
+  const promptTokens =
+    Math.round((system.length + userText.length) / 4) + encodedImages.length * 1000;
+  const completionTokens = Math.round(rawText.length / 4);
+  estimateCostUsd({ model, promptTokens, completionTokens, nativeCost: null, fallbackPricing });
+
+  return {
+    model,
+    rawText,
+    latencyMs: 1,
+    usage: {
+      promptTokens: 0,
+      completionTokens: 0,
+      totalTokens: 0,
+      costUsd: 0,
+      costSource: 'dry_run',
+    },
+  };
+}

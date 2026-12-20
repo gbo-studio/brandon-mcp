@@ -1,0 +1,72 @@
+name: Release to npm
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run tests and npm publish --dry-run without publishing'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Ensure npm >= 11.5.1 for OIDC Trusted Publishing
+        run: |
+          npm install -g npm@latest
+          npm --version
+
+      - name: Verify tag matches package.json version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
+            echo "Tag v${TAG_VERSION} does not match package.json version ${PKG_VERSION}" >&2
+            exit 1
+          fi
+
+      - name: Detect Chrome/Chromium binary
+        run: |
+          if [ -z "${CHROME_PATH:-}" ]; then
+            for bin in google-chrome google-chrome-stable chromium chromium-browser; do
+              if command -v "$bin" >/dev/null 2>&1; then
+                echo "CHROME_PATH=$(command -v "$bin")" >> "$GITHUB_ENV"
+                break
+              fi
+            done
+          fi
+          if [ -z "${CHROME_PATH:-}" ]; then
+            echo "No Chrome/Chromium binary found on runner." >&2
+            exit 1
+          fi
+          "$CHROME_PATH" --version
+
+      - name: Run full test suite
+        run: npm test
+
+      - name: Verify tarball contents
+        run: npm pack --dry-run
+
+      - name: Publish to npm with provenance
+        run: |
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            npm publish --dry-run --access public
+          else
+            npm publish --provenance --access public
+          fi

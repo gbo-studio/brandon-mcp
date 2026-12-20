@@ -1,0 +1,337 @@
+# getbrandon
+
+[![npm version](https://img.shields.io/npm/v/getbrandon.svg)](https://www.npmjs.com/package/getbrandon)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-black.svg)](https://github.com/gbo-studio/brandon-mcp/blob/main/LICENSE)
+[![Node >= 22](https://img.shields.io/badge/node-%3E%3D22-black.svg)](https://nodejs.org)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-0-black.svg)](https://github.com/gbo-studio/brandon-mcp/blob/main/package.json)
+
+> **The design gate for coding agents.**
+> Open, free, BYOK MCP server and CLI PR gate (`Apache-2.0`, zero runtime dependencies, Node 22+). Built by [gbo-studio](https://getbrandon.io).
+
+`getbrandon` renders your actual site in headless Chrome at desktop (`1440px`) and mobile (`390px`), runs deterministic Launch Gates, enforces your `brandon.md` or `DESIGN.md` design contract, and optionally scores the rendered pixels with a calibrated vision critic. Every run returns **at most 5 concrete, code-actionable blockers** so coding agents fix real visual defects instead of looping on linter noise.
+
+## Quick Start
+
+Wire Brandon into your coding agent in one command (no account needed):
+
+```bash
+npx getbrandon install
+```
+
+Run individual commands anytime from your terminal or CI:
+
+```bash
+# Wire Brandon MCP into Claude Code, Cursor, GitHub Copilot, or Codex
+npx getbrandon install
+
+# Run deterministic Launch Gates on any live or local URL (free, no API key)
+npx getbrandon gates https://yoursite.com
+
+# Run full visual + brand-rules acceptance audit (BYOK OpenRouter, ~$0.05–$0.10/run)
+npx getbrandon audit https://yoursite.com
+
+# Scaffold a starter brandon.md design contract
+npx getbrandon init
+```
+
+Works on staging URLs, production domains (`https://yoursite.com`), or local dev servers (`http://127.0.0.1:3000`).
+
+## Why Brandon?
+
+- **Tests rendered pixels, not just source code:** Static CSS linters pass broken layouts (`0` warnings) while headings collide under sticky headers or mobile overflows clip off-screen. Brandon measures real Chrome geometry plus scroll screenshots.
+- **Zero context bloat & predictable cost:** Deterministic `gates` costs `$0` and needs no API key. Full visual `audit` runs out-of-band via BYOK OpenRouter for `~$0.05–$0.10` per run—without burning 200k tokens inside your coding agent's conversation window.
+- **No alert fatigue (`<= 5` blockers):** Every failed run prioritizes `gates -> brand rules -> visual craft` and caps output at 5 concrete fixes with explicit stop guidance (`max 2 iterations`).
+- **Respects intentional craft (`## Intentional Exceptions`):** Pair strict rules with `ALLOW:` / `EXCEPTION:` carve-outs so deliberate art direction is never penalized as generic AI slop.
+- **Drop-in `DESIGN.md` compatible:** Automatically detects `./brandon.md`, `./.brandon/rules.md`, or `./DESIGN.md` (compatible with Dembrandt, Google Stitch, Refero.design, Impeccable, or custom design systems).
+- **Zero runtime dependencies, zero repo clutter:** Pure Node 22+ built-ins. Adds one tiny MCP config entry—no 20-folder harness sprawl.
+
+## Real Proof: Before vs. After
+
+### Flagship case (`04-flagship`, Haldor, v1.2)
+
+| Before (`4.70` FIX) | After (`7.00` PASS, `+2.30`) |
+| --- | --- |
+| ![Haldor Before (4.70 FIX)](https://raw.githubusercontent.com/gbo-studio/brandon-mcp/main/docs/haldor-before.jpg) | ![Haldor After (7.00 PASS)](https://raw.githubusercontent.com/gbo-studio/brandon-mcp/main/docs/haldor-after.jpg) |
+| Failed gates (`hscroll` overflow at 390px, `href="#"` placeholders), brand violations, inline SVG mockup, and below-the-fold type/accent overload | `0` failed gates, `0` critical brand violations, `0` overloaded below-the-fold bands, `0` repeated AI split-headers, `1` unified primary CTA color |
+
+### 4-case proof summary
+
+| Case | Before | After | Delta |
+| --- | --- | --- | --- |
+| `01-saas` | `4.70` FIX | `6.74` PASS | `+2.04` |
+| `02-devtool` | `5.26` FIX | `6.97` PASS | `+1.71` |
+| `03-agency` | `4.05` FIX | `6.99` PASS | `+2.94` |
+| `04-flagship` (Haldor, v1.2) | `4.70` FIX | `7.00` PASS | `+2.30` |
+
+### Blind calibration benchmark (30 sites, 5 models)
+
+In a blind 30-site, 5-model benchmark across 150 award-vs-AI pairs, the calibrated Brandon critic separated every pair (`150/150`, `1.000 ROC-AUC`). In head-to-head builds, `$2/$10` workhorse models guided by Brandon beat raw `$8/$40` frontier flagships without a critic loop.
+
+*Independent tool calibrated against public web design standards; not affiliated with or endorsed by Awwwards.*
+
+## Requirements
+
+- **Node.js 22+** (zero runtime npm dependencies)
+- **Local Chrome or Chromium** (auto-detected on macOS, Linux, and Windows, or set `CHROME_PATH`)
+- **Optional `OPENROUTER_API_KEY`** for `audit` vision scoring (`gates`, `install`, `init`, and `audit --dry-run` need no API key)
+
+## MCP Setup
+
+`getbrandon` speaks newline-delimited JSON-RPC 2.0 over stdio (protocol versions `2024-11-05` and `2025-03-26`). All logs go to `stderr` so `stdout` stays pure JSON-RPC.
+
+### Automatic install (recommended)
+
+```bash
+# Auto-detects Claude Code (.mcp.json), Cursor (.cursor/), Copilot (.vscode/ or .github/), and Codex (.codex/)
+npx getbrandon install
+
+# Target specific tools explicitly
+npx getbrandon install --providers=claude,cursor,copilot,codex
+
+# Also scaffold a starter brandon.md if no brandon.md / DESIGN.md exists
+npx getbrandon install --with-rules
+
+# Preview without touching disk
+npx getbrandon install --dry-run
+```
+
+`install` safely merges into existing JSON configs (preserving all other MCP servers), refuses to overwrite files with comments/invalid JSON, and never modifies an existing `brandon` entry unless `--force` is passed.
+
+### Manual configuration
+
+<details>
+<summary><strong>Claude Code</strong> (<code>.mcp.json</code>)</summary>
+
+```json
+{
+  "mcpServers": {
+    "brandon": {
+      "command": "npx",
+      "args": ["-y", "getbrandon"],
+      "env": {
+        "OPENROUTER_API_KEY": "${OPENROUTER_API_KEY}"
+      }
+    }
+  }
+}
+```
+</details>
+
+<details>
+<summary><strong>Cursor</strong> (<code>.cursor/mcp.json</code>)</summary>
+
+```json
+{
+  "mcpServers": {
+    "brandon": {
+      "command": "npx",
+      "args": ["-y", "getbrandon"],
+      "env": {
+        "OPENROUTER_API_KEY": "${env:OPENROUTER_API_KEY}"
+      }
+    }
+  }
+}
+```
+</details>
+
+<details>
+<summary><strong>GitHub Copilot</strong> (<code>.vscode/mcp.json</code>)</summary>
+
+```json
+{
+  "servers": {
+    "brandon": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "getbrandon"],
+      "env": {
+        "OPENROUTER_API_KEY": "${env:OPENROUTER_API_KEY}"
+      }
+    }
+  }
+}
+```
+</details>
+
+<details>
+<summary><strong>Codex</strong> (<code>.codex/config.toml</code>)</summary>
+
+```toml
+[mcp_servers.brandon]
+command = "npx"
+args = ["-y", "getbrandon"]
+```
+</details>
+
+## MCP Tools
+
+The server exposes exactly three focused tools:
+
+### 1. `brandon_gates`
+
+Fast, deterministic browser launch-gate check via headless Chrome. Zero API key, `$0` cost.
+
+Checks:
+- **Layout & geometry:** horizontal overflow (including clipped overflow masked by `overflow-x: clip` or `hidden`) and text/heading collisions under fixed headers
+- **Accessibility & legibility:** WCAG AA contrast, missing `alt`, joined screen-reader words, reduced-motion visibility, no-JS visibility
+- **Assets & runtime:** uncaught JS exceptions, broken images, unloaded webfonts (`require_webfonts: true`)
+- **Unfinished copy:** `Lorem ipsum`, `TODO`, `href="#"`, leaked template placeholders (`{{...}}`, `[PLACEHOLDER]`, `[object Object]`, `undefined`/`NaN`)
+- **Anti-Slop 2026 signals:** per-viewport type-scale bloat, micro type steps, repeated split section headers, CTA accent proliferation, accent-role overload, inline SVG UI mockups, decorative UI emojis
+- **Optional site checks (`site: true`):** 404 status, legal/privacy pages, `robots.txt`, `sitemap.xml`, `og:image`, and pre-consent third-party requests
+
+### 2. `brandon_audit`
+
+Full visual + design-contract acceptance audit combining:
+1. All deterministic `brandon_gates` checks plus desktop (`1440px`) and mobile (`390px`) deduplicated scroll filmstrips.
+2. Calibrated band-first vision scoring via BYOK OpenRouter (`OPENROUTER_API_KEY`, default `anthropic/claude-sonnet-5.5`, typically `~$0.05–$0.10` per run). Pass `ensemble: true` to average 3 independent vision models in parallel.
+3. Automatic enforcement of `./brandon.md`, `./.brandon/rules.md`, or `./DESIGN.md`.
+
+Output contract:
+- `verdict`: `"PASS"` or `"FIX"` (requires `0` failed launch gates, `0` critical brand violations, and `score >= threshold`, default `6.46`)
+- `score`, `threshold`, `tier`, `jury_band`, `craft_cap`, `pillars`, `dev_criteria`, `anti_slop_2026`, `summary`
+- `gates_failed`, `brand_violations`, `blockers` (strictly capped at `max_blockers`, default `5`; empty on `PASS`), `advisory_notes`, `loop_guidance`, `usage`
+
+Pass `dry_run: true` to test the full pipeline with real headless Chrome evidence and a local `$0` simulated critic.
+
+### 3. `brandon_init_rules`
+
+Scaffolds a compact (`< 10k` chars), testable starter `brandon.md` contract in `dir`. Refuses to overwrite an existing file unless `overwrite: true`.
+
+## CLI Reference
+
+```bash
+# Install MCP configuration into your coding agent(s)
+npx getbrandon install [--providers=claude,cursor,copilot,codex,all] [--with-rules] [--force] [--dry-run] [--json]
+
+# Deterministic launch gates (free, no API key)
+npx getbrandon gates https://yoursite.com [--widths=1440,390] [--region=eu|none] [--site] [--require-webfonts] [--json]
+
+# Full visual + brand-rules acceptance audit (requires OPENROUTER_API_KEY unless --dry-run)
+npx getbrandon audit https://yoursite.com [--rules=./brandon.md] [--threshold=6.46] [--max-blockers=5] [--ensemble] [--keep-evidence=./evidence] [--json]
+
+# Zero-cost local dry run (real headless Chrome + simulated vision critic)
+npx getbrandon audit https://yoursite.com --dry-run --json
+
+# Scaffold starter brandon.md (alias: init-rules)
+npx getbrandon init [--dir=.] [--overwrite] [--json]
+
+# Start MCP stdio server explicitly
+npx getbrandon serve
+```
+
+### Exit Codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | `PASS` (or `install` / `init` succeeded) |
+| `1` | `FIX` / `FAIL` (failed launch gate, critical brand-rule violation, or score below threshold) |
+| `2` | Configuration, Chrome, network, or runtime error |
+
+## Team Brand Rules (`brandon.md` & `DESIGN.md`)
+
+Run `npx getbrandon init` to scaffold `brandon.md`, or keep an existing `DESIGN.md` extracted with Dembrandt, Google Stitch, Refero.design, or your design system.
+
+Auto-discovery order:
+1. `./brandon.md`
+2. `./.brandon/rules.md`
+3. `./DESIGN.md`
+
+Key capabilities:
+- **32,000-char smart budget:** Full `DESIGN.md` specs load untouched; longer specs prioritize `Essentials`, `Do's and Don'ts`, `Enforcement`, `Intentional Exceptions`, `Colors`, `Typography`, and `Writing` instead of truncating trailing rules.
+- **Enforcement levels:** `MUST`, `NEVER`, `Do not`, `Don't`, `Forbidden`, and explicit primary color/type contracts map to `critical` blockers; softer guidance maps to `major`/`minor`.
+- **Viewport & page-type scoping:** Supports `Desktop only (1440px):`, `Mobile only (390px):`, and `Only for: pricing pages` qualifiers.
+- **Intentional Exceptions (`ALLOW:` / `EXCEPTION:`):** Explicitly approve signature brand motifs so Brandon never flags deliberate craft as a defect while keeping hard launch gates active.
+
+```markdown
+## Palette
+- MUST: Use #F7F5F0 for primary surface and #111111 for primary ink.
+- NEVER: Use neon cyan (#00FFFF) or purple-to-pink SaaS hero gradients.
+
+## Intentional Exceptions
+- ALLOW: Subtle ambient ASCII mark in the hero background is a deliberate brand motif, not low-contrast body text.
+- EXCEPTION: Interactive browser frame in the proof section is a real product demo, not a decorative UI mockup.
+```
+
+## GitHub Actions PR Gate
+
+Copy [`examples/brandon-pr-gate.yml`](https://github.com/gbo-studio/brandon-mcp/blob/main/examples/brandon-pr-gate.yml) to `.github/workflows/brandon-pr-gate.yml`. Add `OPENROUTER_API_KEY` as a repository secret if you want full vision audits in CI (omit it to run deterministic Launch Gates for free):
+
+```yaml
+name: Brandon PR Gate
+
+on:
+  pull_request:
+    branches: [main]
+
+jobs:
+  brandon-acceptance:
+    runs-on: ubuntu-latest
+    env:
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build and start preview server
+        run: |
+          npm ci
+          npm run build
+          npx serve -s dist -l 4173 &
+          npx wait-on http://localhost:4173
+
+      - name: Run deterministic Launch Gates
+        run: npx -y getbrandon gates http://localhost:4173 --widths=1440,390 --json
+
+      - name: Run Brandon Acceptance Audit
+        if: env.OPENROUTER_API_KEY != ''
+        run: |
+          npx -y getbrandon audit http://localhost:4173 \
+            --threshold=6.46 \
+            --max-blockers=5 \
+            --keep-evidence=./brandon-evidence \
+            --json > brandon-audit.json
+```
+
+## Current limitations
+
+We prefer clear engineering boundaries over hype:
+
+- **~6.6–7.0/10 craft ceiling without authentic brand assets:** Brandon stops broken layouts, contrast defects, placeholder leaks, and generic AI slop—it cannot substitute for real product photography, custom illustration, or bespoke art direction. Sites relying purely on stock imagery or procedural placeholders intentionally cap below award-tier scores.
+- **Cookie walls & bot protection on live third-party sites:** Auditing unauthenticated third-party URLs behind strict EU/GDPR overlays or aggressive bot walls captures what a first-time headless browser sees. Brandon flags these explicitly via `capture_status` (`obscured` / `blocked`) and `warnings`, but cannot bypass WAFs or click through arbitrary consent flows automatically yet. For reliable gates, target your own staging, preview, or local build URLs.
+- **Signature patterns need a contract (`brandon.md` / `DESIGN.md`):** Without a brand contract, strict anti-template heuristics can occasionally flag deliberate signature UI patterns (for example, an original SaaS bento showcase or subtle ambient background typography). Adding a 3-line `## Intentional Exceptions` section resolves this cleanly.
+- **Local Chrome + BYOK key for visual scoring:** Deterministic `gates` runs offline for free with local Chrome/Chromium; full `audit` vision scoring requires an `OPENROUTER_API_KEY` (`~$0.05–$0.10` per run) and sends captured screenshots to your selected OpenRouter model.
+- **Web pages & scroll views today:** Brandon evaluates rendered web pages (`1440px` and `390px` by default) rather than native mobile apps or authenticated multi-step interactive flows.
+
+## Roadmap
+
+Key milestones ahead (see the full [ROADMAP.md](https://github.com/gbo-studio/brandon-mcp/blob/main/ROADMAP.md) or vote on [GitHub Issues](https://github.com/gbo-studio/brandon-mcp/issues)):
+
+- **Two-stage critic escalation (`v0.5`):** Fast screening by default with automatic senior-model escalation for high-craft pages (`>= 7.5`).
+- **Smart consent-wall dismissal (`--dismiss-consent`):** Optional deterministic dismissal of common EU cookie overlays during live-URL audits.
+- **SARIF 2.1.0 & GitHub Actions annotations (`--sarif`, `--github`):** Native output for GitHub Code Scanning and inline PR annotations.
+- **Multi-route crawling (`--routes=/,/pricing,/docs`):** Aggregated verdicts across multiple key routes in one run.
+- **Hosted GitHub App (`v1.0` GA):** Zero-Chrome CI with automated PR filmstrip comments and design-system drift tracking over time.
+
+## Environment Variables
+
+- `OPENROUTER_API_KEY`: OpenRouter API key for BYOK vision scoring in `audit` (never logged or written to disk)
+- `BRANDON_MODEL`: default OpenRouter model ID override (default `anthropic/claude-sonnet-5.5`)
+- `CHROME_PATH`: optional explicit path to Chrome or Chromium binary
+
+## Security & Privacy
+
+Zero telemetry, zero account required. Deterministic `gates` makes zero external network calls. See [SECURITY.md](https://github.com/gbo-studio/brandon-mcp/blob/main/SECURITY.md) for full details and vulnerability reporting.
+
+## License
+
+Apache-2.0. Copyright 2026 [gbo-studio](https://getbrandon.io). See [LICENSE](https://github.com/gbo-studio/brandon-mcp/blob/main/LICENSE) and [NOTICE](https://github.com/gbo-studio/brandon-mcp/blob/main/NOTICE).
+
+---
+
+### For Product Teams & Agencies
+
+Need help turning your design system into an enforceable `brandon.md` contract and rolling out automated GitHub PR gates across client or product repositories?
+Reach out at [hello@getbrandon.io](mailto:hello@getbrandon.io) or visit [getbrandon.io](https://getbrandon.io).
