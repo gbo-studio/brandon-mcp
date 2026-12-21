@@ -1,4 +1,9 @@
-import { DEFAULT_MAX_BLOCKERS, DEFAULT_THRESHOLD } from './constants.mjs';
+import {
+  DEFAULT_GATE_MODE,
+  DEFAULT_MAX_BLOCKERS,
+  DEFAULT_THRESHOLD,
+  SUPPORTED_GATE_MODES,
+} from './constants.mjs';
 import { formatPublicPath } from './paths.mjs';
 import {
   EFFECT_CHECKS_CATALOG,
@@ -557,7 +562,64 @@ export function aggregateEnsembleEvaluations(evaluations) {
 }
 
 /**
- * Produces the final anti-ESLint-fatigue `brandon_audit` output contract.
+ * Resolves the effective verdict gate mode:
+ *   - Explicit `gateMode` ('ship' | 'award') always wins.
+ *   - If omitted and an explicit numeric `threshold` was provided, uses 'award'
+ *     so `--threshold=6.46` or `--threshold=7.5` actively gates on score.
+ *   - Otherwise defaults to 'ship' (blocks on gates, critical brand rules, and
+ *     critical visual defects; treats calibrated score & craft notes as advisory).
+ */
+export function normalizeGateMode(gateMode, threshold) {
+  if (gateMode !== undefined && gateMode !== null && String(gateMode).trim() !== '') {
+    const normalized = String(gateMode).trim().toLowerCase();
+    if (!SUPPORTED_GATE_MODES.includes(normalized)) {
+      throw new Error(
+        `Unsupported gate_mode "${gateMode}". Use one of: ${SUPPORTED_GATE_MODES.join(', ')}.`
+      );
+    }
+    return normalized;
+  }
+  if (threshold !== undefined && threshold !== null && String(threshold).trim() !== '') {
+    if (Number.isFinite(Number(threshold))) return 'award';
+  }
+  return DEFAULT_GATE_MODE;
+}
+
+function synthesizeScoreGapBlocker({ score, threshold, tier, craftCap = [], pillars = {} }) {
+  const scoreStr = Number.isFinite(score) ? score.toFixed(2) : String(score);
+  const thresholdStr = Number.isFinite(threshold) ? threshold.toFixed(2) : String(threshold);
+
+  if (craftCap.length > 0) {
+    const caps = craftCap.join(', ');
+    return {
+      severity: 'major',
+      source: 'score_gap',
+      pillar: 'design',
+      screen: 'w1440-top.jpg',
+      defect: `Award score ${scoreStr}/10 (${tier}) is below threshold ${thresholdStr} and capped by fake-craft signals (${caps}).`,
+      fix: `Replace synthetic or flat elements (${caps}) with authored art direction or real production media to clear ${thresholdStr}, or use --gate=ship to block only deterministic defects and brand rules.`,
+    };
+  }
+
+  const pillarEntries = Object.entries(pillars || {}).filter(([, v]) => Number.isFinite(Number(v)));
+  pillarEntries.sort((a, b) => Number(a[1]) - Number(b[1]));
+  const lowest = pillarEntries[0] || null;
+  const lowestNote = lowest ? ` (lowest pillar: ${lowest[0]} ${Number(lowest[1]).toFixed(1)}/10)` : '';
+  const lowestTarget = lowest ? `${lowest[0]} craft` : 'overall visual craft';
+
+  return {
+    severity: 'major',
+    source: 'score_gap',
+    pillar: lowest ? lowest[0] : 'design',
+    screen: 'w1440-top.jpg',
+    defect: `Award score ${scoreStr}/10 (${tier}) is below threshold ${thresholdStr}${lowestNote}, with no individual visual defect itemized.`,
+    fix: `Elevate ${lowestTarget} beyond ${String(tier || 'current').toLowerCase()} execution to clear ${thresholdStr}, or use default --gate=ship to block only deterministic defects and brand rules.`,
+  };
+}
+
+/**
+ * Produces the final anti-ESLint-fatigue `brandon_audit` output contract with
+ * explicit Block vs Advise separation and a zero-empty-FIX-blockers invariant.
  */
 export function buildAuditVerdict({
   url,
@@ -565,7 +627,8 @@ export function buildAuditVerdict({
   evaluation,
   brandRules,
   cwd = process.cwd(),
-  threshold = DEFAULT_THRESHOLD,
+  threshold,
+  gateMode,
   maxBlockers = DEFAULT_MAX_BLOCKERS,
   usage,
   evidence,
@@ -573,8 +636,13 @@ export function buildAuditVerdict({
   warnings = [],
   gateOptions = {},
 }) {
-  const numThreshold = Number.isFinite(Number(threshold)) ? Number(threshold) : DEFAULT_THRESHOLD;
+  const effectiveGateMode = normalizeGateMode(gateMode, threshold);
+  const numThreshold =
+    threshold !== undefined && threshold !== null && Number.isFinite(Number(threshold))
+      ? Number(threshold)
+      : DEFAULT_THRESHOLD;
   const gatesFailed = mapAuditGates(auditReport);
+  const failedGateIds = new Set(gatesFailed.map((g) => canonicalGateId(g.id)));
   const { gates_checked: gatesChecked, gates_summary: gatesSummary } = buildCheckedGates(
     auditReport,
     gateOptions
@@ -585,35 +653,103 @@ export function buildAuditVerdict({
   const criticalBrandViolations = brandViolations.filter(
     (v) => normalizeSeverity(v.severity) === 'critical'
   );
+  const nonCriticalBrandViolations = brandViolations.filter(
+    (v) => normalizeSeverity(v.severity) !== 'critical'
+  );
 
-  const score = Number(evaluation.overall_score);
-  const passed =
-    gatesFailed.length === 0 &&
-    criticalBrandViolations.length === 0 &&
-    score >= numThreshold;
-
-  const verdict = passed ? 'PASS' : 'FIX';
-
-  const allPrioritized = buildBlockers({
-    gatesFailed,
-    brandViolations,
-    visualDefects: evaluation.top_defects || [],
-    maxBlockers,
-  });
-
-  const blockers = verdict === 'FIX' ? allPrioritized : [];
-  const advisoryNotes = verdict === 'PASS' ? allPrioritized.slice(0, 3) : [];
-
-  const loopGuidance =
-    verdict === 'PASS'
-      ? `PASS (score ${score} >= ${numThreshold}, 0 failed gates, 0 critical brand violations). Stop iterating and ship; do not start another fix loop.`
-      : `FIX required. Fix ONLY the ${blockers.length} listed blocker(s) in priority order (gates -> brand rules -> visual defects), then re-run brandon_audit. Run at most 2 fix iterations total to avoid token-burning loops; do not refactor unrelated passing sections.`;
+  const rawVisualDefects = Array.isArray(evaluation?.top_defects) ? evaluation.top_defects : [];
+  const nonGateVisualDefects = rawVisualDefects.filter(
+    (d) => !visualRestatesFailedGate(d, failedGateIds)
+  );
+  const criticalVisualDefects = nonGateVisualDefects.filter(
+    (d) => normalizeSeverity(d.severity, 'major') === 'critical'
+  );
+  const craftVisualDefects = nonGateVisualDefects.filter(
+    (d) => normalizeSeverity(d.severity, 'major') !== 'critical'
+  );
 
   // Fake-craft cap (synthetic CG / pastiche / no production imagery) from any judge in the ensemble.
   const craftCap = [...new Set([
     ...(evaluation?.art_direction_markers?.capped_by || []),
     ...((usage?.per_model || []).flatMap((m) => m?.art_direction_markers?.capped_by || [])),
   ])];
+
+  const score = Number(evaluation.overall_score);
+  const tier = deriveScoreTier(score);
+  const hasHardBlockers =
+    gatesFailed.length > 0 ||
+    criticalBrandViolations.length > 0 ||
+    criticalVisualDefects.length > 0;
+  const scoreMissed = effectiveGateMode === 'award' && score < numThreshold;
+
+  const passed = !hasHardBlockers && !scoreMissed;
+  const verdict = passed ? 'PASS' : 'FIX';
+
+  let blockers = [];
+  let advisoryNotes = [];
+
+  if (verdict === 'PASS') {
+    advisoryNotes = buildBlockers({
+      gatesFailed: [],
+      brandViolations: nonCriticalBrandViolations,
+      visualDefects: craftVisualDefects,
+      maxBlockers: effectiveGateMode === 'award' ? Math.min(maxBlockers, 3) : maxBlockers,
+    });
+  } else if (effectiveGateMode === 'award' && scoreMissed) {
+    blockers = buildBlockers({
+      gatesFailed,
+      brandViolations,
+      visualDefects: rawVisualDefects,
+      maxBlockers,
+    });
+    if (blockers.length === 0) {
+      blockers = [
+        synthesizeScoreGapBlocker({
+          score,
+          threshold: numThreshold,
+          tier,
+          craftCap,
+          pillars: evaluation.pillars,
+        }),
+      ];
+    }
+  } else {
+    // Ship mode (or award mode where score >= threshold and only a hard defect failed):
+    // block strictly on hard failures; keep craft/taste suggestions separate under advisory_notes.
+    blockers = buildBlockers({
+      gatesFailed,
+      brandViolations: criticalBrandViolations,
+      visualDefects: criticalVisualDefects,
+      maxBlockers,
+    });
+    advisoryNotes = buildBlockers({
+      gatesFailed: [],
+      brandViolations: nonCriticalBrandViolations,
+      visualDefects: craftVisualDefects,
+      maxBlockers,
+    });
+  }
+
+  let loopGuidance;
+  if (verdict === 'PASS') {
+    if (effectiveGateMode === 'ship') {
+      const advSuffix =
+        advisoryNotes.length > 0
+          ? ` ${advisoryNotes.length} optional craft suggestion(s) are listed under advisory_notes.`
+          : '';
+      loopGuidance = `PASS (ship gate: 0 failed gates, 0 critical brand violations, 0 critical visual defects; craft score ${score}/10 · ${tier}). Stop iterating and ship; do not start another fix loop.${advSuffix}`;
+    } else {
+      loopGuidance = `PASS (award gate: score ${score} >= ${numThreshold}, 0 failed gates, 0 critical brand violations). Stop iterating and ship; do not start another fix loop.`;
+    }
+  } else if (effectiveGateMode === 'ship') {
+    const advSuffix =
+      advisoryNotes.length > 0
+        ? ` ${advisoryNotes.length} non-blocking craft suggestion(s) are listed separately under advisory_notes.`
+        : '';
+    loopGuidance = `FIX required (ship gate). Fix ONLY the ${blockers.length} blocking issue(s) (gates -> critical brand rules -> critical visual defects), then re-run brandon_audit. Run at most 2 fix iterations total to avoid token-burning loops; do not refactor unrelated passing sections.${advSuffix}`;
+  } else {
+    loopGuidance = `FIX required (award gate, threshold ${numThreshold}). Fix ONLY the ${blockers.length} listed blocker(s) in priority order (gates -> brand rules -> visual defects), then re-run brandon_audit. Run at most 2 fix iterations total to avoid token-burning loops; do not refactor unrelated passing sections.`;
+  }
 
   const captureStatus = auditReport?.captureStatus || 'ok';
   const captureIssues = Array.isArray(auditReport?.captureIssues) ? auditReport.captureIssues : [];
@@ -639,13 +775,14 @@ export function buildAuditVerdict({
 
   return {
     verdict,
+    gate_mode: effectiveGateMode,
     url,
     score,
     threshold: numThreshold,
     capture_status: captureStatus,
     capture_issues: captureIssues,
     jury_band: evaluation.jury_band || deriveJuryBand(score),
-    tier: deriveScoreTier(score),
+    tier,
     craft_cap: craftCap,
     pillars: evaluation.pillars,
     dev_criteria: evaluation.dev_criteria,

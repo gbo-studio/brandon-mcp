@@ -41,6 +41,8 @@ export const ENSEMBLE_MODELS = [
 ];
 
 export const DEFAULT_THRESHOLD = 6.46;
+export const DEFAULT_GATE_MODE = 'ship';
+export const SUPPORTED_GATE_MODES = ['ship', 'award'];
 export const DEFAULT_MAX_BLOCKERS = 5;
 export const DEFAULT_WIDTHS = [1440, 390];
 export const DEFAULT_REGION = 'eu';

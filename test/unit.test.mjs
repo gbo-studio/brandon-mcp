@@ -36,6 +36,7 @@ import {
   buildBlockers,
   buildCheckedGates,
   mapAuditGates,
+  normalizeGateMode,
 } from '../src/verdict.mjs';
 
 test('bundled assets resolve locally with zero parent-directory references', () => {
@@ -141,13 +142,131 @@ test('buildAuditVerdict enforces PASS/FIX rules across gates, critical brand rul
   });
   assert.equal(minorBrandRes.verdict, 'PASS');
 
-  // Case 5: 0 gates, 0 brand violations, score just below default 6.46 => FIX
-  const lowScoreRes = buildAuditVerdict({
+  // Case 5a: Default ship mode: 0 gates, 0 critical brand rules, 0 critical visual defects, score 6.45 => PASS (score is advisory)
+  const shipModeRes = buildAuditVerdict({
     ...common,
     auditReport: { gates: [] },
-    evaluation: { ...baseEval, overall_score: 6.45 },
+    evaluation: {
+      ...baseEval,
+      overall_score: 6.45,
+      top_defects: [
+        {
+          rank: 1,
+          severity: 'major',
+          pillar: 'design',
+          evidence_screen: 'w1440-top.jpg',
+          defect: 'Hero display scale feels restrained',
+          fix: 'Increase h1 clamp to 96px',
+        },
+      ],
+    },
   });
-  assert.equal(lowScoreRes.verdict, 'FIX');
+  assert.equal(shipModeRes.gate_mode, 'ship');
+  assert.equal(shipModeRes.verdict, 'PASS');
+  assert.equal(shipModeRes.blockers.length, 0);
+  assert.equal(shipModeRes.advisory_notes.length, 1);
+  assert.equal(shipModeRes.advisory_notes[0].source, 'visual');
+
+  // Case 5b: Award mode (explicit threshold or gateMode='award'): score 6.45 < 6.46 => FIX with >= 1 concrete blocker
+  const awardModeRes = buildAuditVerdict({
+    ...common,
+    auditReport: { gates: [] },
+    threshold: 6.46,
+    evaluation: { ...baseEval, overall_score: 6.45, top_defects: [] },
+  });
+  assert.equal(awardModeRes.gate_mode, 'award');
+  assert.equal(awardModeRes.verdict, 'FIX');
+  assert.ok(awardModeRes.blockers.length >= 1, 'FIX verdict must never return 0 blockers');
+  assert.equal(awardModeRes.blockers[0].source, 'score_gap');
+});
+
+test('v0.4.4 Block vs Advise: ship mode separates blockers from craft advice and award mode eliminates 0-blocker FIX', () => {
+  assert.equal(normalizeGateMode(undefined, undefined), 'ship');
+  assert.equal(normalizeGateMode(undefined, 6.46), 'award');
+  assert.equal(normalizeGateMode('ship', 6.46), 'ship');
+  assert.equal(normalizeGateMode('award', undefined), 'award');
+  assert.throws(() => normalizeGateMode('invalid', undefined), /Unsupported gate_mode/i);
+
+  const common = {
+    url: 'http://localhost:3000',
+    brandRules: { active: false, source: 'none', path: null },
+    maxBlockers: 5,
+    usage: { models: ['m'], cost_usd: 0.05, latency_ms: 1000 },
+    evidence: { dir: null, kept: false, images: ['w1440-top.jpg'], widths: [1440] },
+    dryRun: false,
+  };
+
+  // Exact Investment Memo scenario: clean commercial site (6.40, 0 gates, 0 brand violations, 0 top_defects, craft_cap)
+  const commercialEval = {
+    overall_score: 6.4,
+    pillars: { design: 6.3, usability: 6.8, creativity: 6.1, content: 6.5 },
+    summary: 'Clean commercial agency page with zero broken gates.',
+    brand_violations: [],
+    top_defects: [],
+    art_direction_markers: { capped_by: ['synthetic_or_flat_cg'] },
+  };
+
+  // Default ship mode: PASS cleanly without blocking a commercial client deploy
+  const shipPass = buildAuditVerdict({
+    ...common,
+    auditReport: { gates: [] },
+    evaluation: commercialEval,
+  });
+  assert.equal(shipPass.verdict, 'PASS');
+  assert.equal(shipPass.gate_mode, 'ship');
+  assert.equal(shipPass.blockers.length, 0);
+  assert.match(shipPass.loop_guidance, /^PASS.*ship gate/i);
+
+  // Award mode: FIX, and MUST synthesize 1 concrete score_gap blocker citing craft_cap — NEVER "0 listed blocker(s)"
+  const awardFix = buildAuditVerdict({
+    ...common,
+    gateMode: 'award',
+    auditReport: { gates: [] },
+    evaluation: commercialEval,
+  });
+  assert.equal(awardFix.verdict, 'FIX');
+  assert.equal(awardFix.gate_mode, 'award');
+  assert.equal(awardFix.blockers.length, 1);
+  assert.equal(awardFix.blockers[0].source, 'score_gap');
+  assert.match(awardFix.blockers[0].defect, /6\.40\/10.*6\.46/);
+  assert.match(awardFix.blockers[0].defect, /synthetic_or_flat_cg/);
+  assert.doesNotMatch(awardFix.loop_guidance, /\b0\s+(?:blocking|listed)/i);
+
+  // Ship mode with 1 failed gate + 2 major visual suggestions: ONLY the gate blocks; visual suggestions stay advisory
+  const shipMixed = buildAuditVerdict({
+    ...common,
+    auditReport: { gates: [{ id: 'hscroll', scope: 'page', message: 'Horizontal overflow at 390px: 24px' }] },
+    evaluation: {
+      ...commercialEval,
+      top_defects: [
+        { rank: 1, severity: 'major', pillar: 'design', evidence_screen: 'w1440-top.jpg', defect: 'Hero headline feels modest', fix: 'Scale up h1' },
+        { rank: 2, severity: 'minor', pillar: 'content', evidence_screen: 'w1440-top.jpg', defect: 'Footer spacing slightly tight', fix: 'Add 16px margin' },
+      ],
+    },
+  });
+  assert.equal(shipMixed.verdict, 'FIX');
+  assert.equal(shipMixed.blockers.length, 1);
+  assert.equal(shipMixed.blockers[0].source, 'gate');
+  assert.equal(shipMixed.advisory_notes.length, 2);
+  assert.equal(shipMixed.advisory_notes[0].source, 'visual');
+
+  // Ship mode with 1 critical visual defect + 1 minor visual defect: only critical defect blocks
+  const shipCriticalVisual = buildAuditVerdict({
+    ...common,
+    auditReport: { gates: [] },
+    evaluation: {
+      ...commercialEval,
+      top_defects: [
+        { rank: 1, severity: 'critical', pillar: 'usability', evidence_screen: 'w1440-top.jpg', defect: 'CTA completely occluded by modal backdrop', fix: 'Fix z-index stacking' },
+        { rank: 2, severity: 'minor', pillar: 'design', evidence_screen: 'w1440-top.jpg', defect: 'Subtle letter-spacing polish', fix: 'Tighten tracking' },
+      ],
+    },
+  });
+  assert.equal(shipCriticalVisual.verdict, 'FIX');
+  assert.equal(shipCriticalVisual.blockers.length, 1);
+  assert.equal(shipCriticalVisual.blockers[0].severity, 'critical');
+  assert.equal(shipCriticalVisual.advisory_notes.length, 1);
+  assert.equal(shipCriticalVisual.advisory_notes[0].severity, 'minor');
 });
 
 test('aggregateEnsembleEvaluations averages pillars and merges violations across 3 models', () => {

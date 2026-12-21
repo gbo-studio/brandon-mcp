@@ -351,16 +351,53 @@ test('v0.4.3 CLI auth, install --scan/--dry-run Cobalt UX, and honest dry-run/no
     assert.equal(fs.existsSync(path.join(repoDir, 'brandon.md')), true);
     assert.match(fs.readFileSync(path.join(repoDir, 'DESIGN.md'), 'utf8'), /#1F4FFF/i);
 
-    // 4. `audit --dry-run` human output (without rules) shows DRY RUN · SIMULATED + honest callout + generic baseline label
+    // 4. `audit --dry-run` human output (without rules) shows DRY RUN · SIMULATED + Gate ship + honest callout + generic baseline label
     const dryAuditHuman = await runBin(
       ['audit', `${fixture.baseUrl}/pass`, '--widths=1440', '--dry-run'],
       { env: { ...isolatedEnv, BRANDON_NO_CREDENTIALS: '1', NO_COLOR: '1' } }
     );
     assert.equal(dryAuditHuman.code, 0, dryAuditHuman.stderr);
     assert.match(dryAuditHuman.stdout, /DRY RUN · SIMULATED/);
+    assert.match(dryAuditHuman.stdout, /Gate\s+ship/);
     assert.match(dryAuditHuman.stdout, /Dry run · Simulated visual critique/i);
     assert.match(dryAuditHuman.stdout, /none \(generic craft baseline\)/);
     assert.match(dryAuditHuman.stdout.replace(/\n\s*│\s*/g, ' '), /npx getbrandon auth/);
+
+    // 5. v0.4.4 `gates --rules` deterministically catches NEVER #F7F5F0 with zero API key => exit 1 (FIX)
+    const strictRulePath = path.join(workDir, 'strict-brand.md');
+    fs.writeFileSync(
+      strictRulePath,
+      '# Strict Brand Contract\n\n## Forbidden\n- NEVER #F7F5F0 background anywhere\n',
+      'utf8'
+    );
+    const gatesRuleFail = await runBin(
+      ['gates', `${fixture.baseUrl}/pass`, '--widths=1440', `--rules=${strictRulePath}`, '--json'],
+      { env: { ...isolatedEnv, BRANDON_NO_CREDENTIALS: '1' } }
+    );
+    assert.equal(gatesRuleFail.code, 1, gatesRuleFail.stderr);
+    const gatesRuleJson = JSON.parse(gatesRuleFail.stdout);
+    assert.equal(gatesRuleJson.verdict, 'FIX');
+    assert.equal(gatesRuleJson.rules_applied.active, true);
+    assert.ok(gatesRuleJson.brand_violations.length >= 1);
+    assert.equal(gatesRuleJson.blockers[0].source, 'brand_rule');
+
+    // 6. v0.4.4 `audit --gate=award --threshold=9.5 --dry-run` fails with >= 1 blocker (never 0-blocker FIX); invalid --gate exits 2
+    const awardGateFail = await runBin(
+      ['audit', `${fixture.baseUrl}/pass`, '--widths=1440', '--gate=award', '--threshold=9.5', '--dry-run', '--json'],
+      { env: { ...isolatedEnv, BRANDON_NO_CREDENTIALS: '1' } }
+    );
+    assert.equal(awardGateFail.code, 1, awardGateFail.stderr);
+    const awardGateJson = JSON.parse(awardGateFail.stdout);
+    assert.equal(awardGateJson.verdict, 'FIX');
+    assert.equal(awardGateJson.gate_mode, 'award');
+    assert.ok(awardGateJson.blockers.length >= 1, 'award FIX must never return 0 blockers');
+
+    const badGateMode = await runBin(
+      ['audit', `${fixture.baseUrl}/pass`, '--gate=bogus', '--dry-run'],
+      { env: { ...isolatedEnv, BRANDON_NO_CREDENTIALS: '1' } }
+    );
+    assert.equal(badGateMode.code, 2);
+    assert.match(badGateMode.stderr, /Unsupported gate_mode/i);
   } finally {
     await fixture.close();
     fs.rmSync(workDir, { recursive: true, force: true });

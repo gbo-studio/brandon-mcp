@@ -1,5 +1,6 @@
 import path from 'node:path';
 import {
+  DEFAULT_GATE_MODE,
   DEFAULT_MAX_BLOCKERS,
   DEFAULT_MODEL,
   DEFAULT_THRESHOLD,
@@ -92,6 +93,8 @@ AUTH OPTIONS:
 GATES OPTIONS:
   --widths=1440,390          Viewport widths in px (default: ${DEFAULT_WIDTHS.join(',')})
   --region=eu|none           Privacy consent region mode (default: eu)
+  --rules=path               Explicit brandon.md or DESIGN.md for deterministic brand checks
+  --cwd=dir                  Working directory for rules auto-discovery (default: current dir)
   --site                     Also run site-wide gates (404, legal, robots, sitemap, og:image)
   --legal=auto|de|none       Legal page requirement for --site (default: auto)
   --require-webfonts         Fail if no custom webfont loads
@@ -101,12 +104,15 @@ GATES OPTIONS:
   --json                     Print structured JSON output
 
 AUDIT OPTIONS:
+  --gate=ship|award          Verdict mode: ship (default — blocks on gates & critical rules/defects;
+                             score & craft notes are advisory) or award (also gates on --threshold)
   --provider=auto            LLM provider: auto|openrouter|anthropic|openai|gemini (default: auto)
   --rules=path               Explicit brandon.md or DESIGN.md rules file (default: auto-discover & layer)
   --cwd=dir                  Working directory for rules & .env discovery (default: current dir)
   --model=id                 Model ID override (default: BRANDON_MODEL or provider default)
   --ensemble                 Run calibrated multi-model ensemble (OpenRouter or 2+ direct keys)
-  --threshold=6.46           Minimum weighted score for PASS (default: ${DEFAULT_THRESHOLD})
+  --threshold=6.46           Score cutoff for award mode (default reference: ${DEFAULT_THRESHOLD};
+                             passing --threshold activates --gate=award unless --gate=ship is set)
   --max-blockers=5           Strict cap on returned blockers (default: ${DEFAULT_MAX_BLOCKERS})
   --widths=1440,390          Viewport widths in px (default: ${DEFAULT_WIDTHS.join(',')})
   --region=eu|none           Privacy consent region mode (default: eu)
@@ -133,7 +139,7 @@ INIT OPTIONS (init / init-rules):
 
 EXIT CODES:
   0  PASS (or command succeeded)
-  1  FIX / FAIL (gates failed, critical brand rule violation, or score < threshold)
+  1  FIX / FAIL (blocking gates, critical brand rule/visual defects, or score < threshold in award mode)
   2  Configuration, network, Chrome, or runtime error
 `;
 
@@ -286,6 +292,19 @@ function formatGatesHuman(res, { stream = process.stdout, env = process.env } = 
     ? `${summary.passed}/${summary.total} passed${summary.failed > 0 ? ` · ${summary.failed} failed` : ''}${summary.skipped > 0 ? ` · ${summary.skipped} skipped` : ''}`
     : `${res.gates_failed.length} failed`;
 
+  let rulesLabel = null;
+  if (res.rules_applied?.active) {
+    if (
+      res.rules_applied.layered &&
+      Array.isArray(res.rules_applied.files) &&
+      res.rules_applied.files.length > 1
+    ) {
+      rulesLabel = `${p.green}${res.rules_applied.files.join(' + ')}${p.reset} ${p.dim}(deterministic)${p.reset}`;
+    } else {
+      rulesLabel = `${p.green}${res.rules_applied.path}${p.reset} ${p.dim}(deterministic)${p.reset}`;
+    }
+  }
+
   const lines = [
     ...renderHeader({
       title: 'launch gates',
@@ -299,6 +318,7 @@ function formatGatesHuman(res, { stream = process.stdout, env = process.env } = 
         ['URL', res.url],
         ['Viewports', `${res.widths.join(', ')}px`],
         ['Result', `${countsPart}  ${p.dim}·  ${formatDuration(res.duration_ms)}${p.reset}`],
+        rulesLabel ? ['Rules', rulesLabel] : null,
         res.capture_status && res.capture_status !== 'ok'
           ? ['Capture', `${p.yellow}${res.capture_status.toUpperCase()}${p.reset}`]
           : null,
@@ -312,8 +332,26 @@ function formatGatesHuman(res, { stream = process.stdout, env = process.env } = 
     lines.push(...checklistLines);
   }
 
+  if (Array.isArray(res.brand_violations) && res.brand_violations.length > 0) {
+    lines.push(
+      '',
+      renderSectionHeading(`Brand Rule Violations (${res.brand_violations.length})`, '(deterministic)', {
+        palette: p,
+      })
+    );
+    for (const v of res.brand_violations) {
+      const sevColor = v.severity === 'critical' ? p.red : p.yellow;
+      lines.push(
+        ...wrapLines(
+          `${sevColor}[${String(v.severity || 'critical').toUpperCase()}]${p.reset} ${p.dim}(${v.screen})${p.reset} ${v.rule}: ${v.observation}`,
+          { width, indent: '    ' }
+        )
+      );
+    }
+  }
+
   if (res.blockers.length > 0) {
-    lines.push('', renderSectionHeading(`Blockers (${res.blockers.length})`, '', { palette: p }));
+    lines.push('', renderSectionHeading(`Blocking Issues (${res.blockers.length})`, '', { palette: p }));
     res.blockers.forEach((b, idx) => {
       const sev = `${p.red}${b.severity.toUpperCase()}${p.reset}`;
       lines.push(
@@ -341,7 +379,7 @@ function formatGatesHuman(res, { stream = process.stdout, env = process.env } = 
   const nextHint =
     res.verdict === 'PASS'
       ? `Run full visual & brand audit: npx getbrandon audit ${res.url} (save a key via "npx getbrandon auth" — BYOK: ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY — or add --dry-run)`
-      : `Fix ONLY the ${res.blockers.length} failed gate(s) above, then re-run: npx getbrandon gates ${res.url}`;
+      : `Fix ONLY the ${res.blockers.length} blocking issue(s) above, then re-run: npx getbrandon gates ${res.url}`;
 
   lines.push('', `  ${p.cobalt}Next:${p.reset} ${nextHint}`, '');
   return `${lines.join('\n')}\n`;
@@ -351,6 +389,7 @@ function formatAuditHuman(res, { stream = process.stdout, env = process.env } = 
   const p = createPalette({ stream, env });
   const width = getLayoutWidth(stream);
   const isDry = Boolean(res.dry_run);
+  const gateMode = res.gate_mode || DEFAULT_GATE_MODE;
   const badge = isDry ? 'DRY RUN · SIMULATED' : res.verdict;
   const badgeTone = isDry ? 'warn' : res.verdict === 'PASS' ? 'pass' : 'fail';
 
@@ -380,10 +419,22 @@ function formatAuditHuman(res, { stream = process.stdout, env = process.env } = 
       : `${p.green}${res.gates_summary.passed}/${res.gates_summary.total} passed${p.reset}`
     : null;
 
-  const scoreTone = isDry ? p.yellow : res.score >= res.threshold ? p.green : p.red;
+  const scoreTone = isDry
+    ? p.yellow
+    : res.score >= res.threshold
+      ? p.green
+      : gateMode === 'award'
+        ? p.red
+        : p.cobalt;
   const bandText = isDry
     ? 'simulated · not a real jury score'
-    : `threshold ${res.threshold} · ${res.jury_band}`;
+    : gateMode === 'award'
+      ? `award gate >= ${res.threshold} · ${res.jury_band}`
+      : `advisory craft score · ${res.jury_band}`;
+  const gateModeLabel =
+    gateMode === 'award'
+      ? `${p.cobalt}award${p.reset} ${p.dim}(blocks on gates, critical rules & score < ${res.threshold})${p.reset}`
+      : `${p.cobalt}ship${p.reset} ${p.dim}(blocks on gates & critical rules/defects · craft score advisory)${p.reset}`;
 
   const lines = [
     ...renderHeader({
@@ -396,6 +447,7 @@ function formatAuditHuman(res, { stream = process.stdout, env = process.env } = 
     ...renderMetaRows(
       [
         ['URL', res.url],
+        ['Gate', gateModeLabel],
         res.capture_status && res.capture_status !== 'ok'
           ? ['Capture', `${p.yellow}${res.capture_status.toUpperCase()}${p.reset}`]
           : null,
@@ -449,7 +501,7 @@ function formatAuditHuman(res, { stream = process.stdout, env = process.env } = 
   if (res.blockers.length > 0) {
     lines.push(
       '',
-      renderSectionHeading(`Prioritized Blockers`, `(${res.blockers.length}, capped)`, { palette: p })
+      renderSectionHeading(`Blocking Issues`, `(${res.blockers.length}, must fix)`, { palette: p })
     );
     res.blockers.forEach((b, idx) => {
       const sevColor = b.severity === 'critical' ? p.red : b.severity === 'major' ? p.yellow : p.dim;
@@ -460,6 +512,31 @@ function formatAuditHuman(res, { stream = process.stdout, env = process.env } = 
       lines.push(...wrapLines(b.defect, { width, indent: '       ' }));
       lines.push(
         ...wrapLines(`${p.cobalt}Fix →${p.reset} ${b.fix}`, {
+          width,
+          indent: '       ',
+        })
+      );
+    });
+  }
+
+  if (Array.isArray(res.advisory_notes) && res.advisory_notes.length > 0) {
+    lines.push(
+      '',
+      renderSectionHeading(
+        `Design & Craft Advice`,
+        `(${res.advisory_notes.length}, non-blocking)`,
+        { palette: p }
+      )
+    );
+    res.advisory_notes.forEach((n, idx) => {
+      const sevColor = n.severity === 'major' ? p.cobalt : p.dim;
+      lines.push(
+        '',
+        `    ${p.dim}${idx + 1}.${p.reset} ${sevColor}[${n.severity.toUpperCase()} · ${n.source}]${p.reset}  ${p.dim}${n.screen}${p.reset}`
+      );
+      lines.push(...wrapLines(n.defect, { width, indent: '       ' }));
+      lines.push(
+        ...wrapLines(`${p.dim}Suggestion →${p.reset} ${n.fix}`, {
           width,
           indent: '       ',
         })
@@ -1226,7 +1303,16 @@ export async function runCli(
     if (cmd === 'gates') {
       const { positionals, flags } = parseCliArgs(argv.slice(1), {
         booleanFlags: new Set(['json', 'site', 'require-webfonts']),
-        valueFlags: new Set(['widths', 'region', 'legal', 'max-blockers', 'timeout', 'chrome']),
+        valueFlags: new Set([
+          'widths',
+          'region',
+          'rules',
+          'cwd',
+          'legal',
+          'max-blockers',
+          'timeout',
+          'chrome',
+        ]),
       });
       if (flags.help) {
         stdout.write(HELP_TEXT);
@@ -1254,6 +1340,8 @@ export async function runCli(
           url,
           widths: flags.widths,
           region: flags.region,
+          rules_path: flags.rules,
+          cwd: flags.cwd,
           site: Boolean(flags.site),
           legal: flags.legal,
           require_webfonts: Boolean(flags['require-webfonts']),
@@ -1277,6 +1365,7 @@ export async function runCli(
       const { positionals, flags } = parseCliArgs(argv.slice(1), {
         booleanFlags: new Set(['json', 'ensemble', 'dry-run', 'site', 'require-webfonts']),
         valueFlags: new Set([
+          'gate',
           'provider',
           'rules',
           'cwd',
@@ -1312,6 +1401,7 @@ export async function runCli(
         result = await runAudit(
           {
             url,
+            gate_mode: flags.gate,
             provider: flags.provider,
             rules_path: flags.rules,
             cwd: flags.cwd,

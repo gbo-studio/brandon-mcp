@@ -2,6 +2,15 @@
 
 All notable changes to `getbrandon` are documented in this file.
 
+## [0.4.4]
+
+### Added
+- **Block vs Advise (`--gate=ship|award`, default `ship`):** Separates hard shipping blockers from craft coaching. In default `ship` mode, builds fail (`FIX`) only on failed deterministic launch gates, critical brand-contract violations, or critical visual/usability blockers — while major/minor craft suggestions appear cleanly in `advisory_notes` (human CLI + JSON/MCP) without falsely blocking clean commercial sites. Pass `--gate=award` (or `gate: "award"` in MCP) for strict Awwwards-tier score gating (`score >= 6.46`).
+- **Deterministic brand-contract enforcement in `gates` and `audit`:** `npx getbrandon gates` (free, zero API key) and `brandon_gates` now auto-discover `brandon.md` / `DESIGN.md` (or accept `--rules` / `--cwd`) and deterministically enforce declared `NEVER` bans (fonts, banned hex colors, drop shadows, glass/blur, generic pill badges, gradients) directly against live Chrome DOM measurements — surfacing critical contract breaches as hard blockers with zero LLM cost.
+
+### Fixed
+- **Eliminated `0-blocker FIX` paradox:** Every `FIX` verdict in both `ship` and `award` mode is now guaranteed to return at least one concrete, prioritized blocker. In `award` mode, when a clean site passes all gates and rules but falls below the `6.46` award threshold (e.g., due to missing real photography or craft ceiling), Brandon synthesizes an explicit, actionable score-gap blocker explaining the exact gap and ceiling.
+
 ## [0.4.3] — 2026-12-21
 
 ### Added

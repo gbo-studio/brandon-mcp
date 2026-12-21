@@ -13,6 +13,7 @@ import {
   DEFAULT_WIDTHS,
   ENSEMBLE_MODELS,
   FALLBACK_PRICING_PER_M,
+  SUPPORTED_GATE_MODES,
 } from './constants.mjs';
 import {
   encodeImageAsDataUrl,
@@ -20,7 +21,7 @@ import {
   selectEvidenceImages,
   summarizeAuditForPrompt,
 } from './evidence.mjs';
-import { simulateDryRunVision } from './openrouter.mjs';
+import { checkDeterministicBrandRules, simulateDryRunVision } from './openrouter.mjs';
 import { formatPublicPath } from './paths.mjs';
 import { buildBrandonCriticPrompts, parseCriticResponse } from './prompts.mjs';
 import { callVisionProvider, resolveAuditTargets } from './providers.mjs';
@@ -36,6 +37,7 @@ import {
   buildBlockers,
   buildCheckedGates,
   mapAuditGates,
+  normalizeGateMode,
 } from './verdict.mjs';
 
 /**
@@ -45,13 +47,22 @@ export const MCP_TOOLS = [
   {
     name: 'brandon_gates',
     description:
-      'Run fast, deterministic browser Launch Gates via headless Chrome with ZERO API key required. Checks horizontal overflow, uncaught JS exceptions, WCAG AA contrast, broken images, missing alt, unloaded webfonts, joined screen-reader words, reduced-motion and no-JS visibility, and unfinished copy (Lorem ipsum, TODO, href="#"). Works on http://localhost:* and https://*.',
+      'Run fast, deterministic browser Launch Gates via headless Chrome with ZERO API key required, plus deterministic brand-contract checks when brandon.md or DESIGN.md is present. Checks horizontal overflow, uncaught JS exceptions, WCAG AA contrast, broken images, missing alt, unloaded webfonts, joined screen-reader words, reduced-motion and no-JS visibility, unfinished copy (Lorem ipsum, TODO, href="#"), and explicit NEVER hex/shadow/gradient rules. Works on http://localhost:* and https://*.',
     inputSchema: {
       type: 'object',
       properties: {
         url: {
           type: 'string',
           description: 'Target http:// or https:// URL to check (e.g. http://localhost:3000).',
+        },
+        rules_path: {
+          type: 'string',
+          description:
+            'Optional explicit path to a brandon.md or DESIGN.md file for deterministic NEVER hex/shadow/gradient checks. When omitted, auto-discovers ./brandon.md, ./.brandon/rules.md, or ./DESIGN.md relative to cwd.',
+        },
+        cwd: {
+          type: 'string',
+          description: 'Working directory for rules auto-discovery (defaults to server cwd).',
         },
         widths: {
           type: 'array',
@@ -106,7 +117,7 @@ export const MCP_TOOLS = [
   {
     name: 'brandon_audit',
     description:
-      'Run a full Brandon acceptance audit: headless Chrome launch gates + desktop/mobile scroll filmstrips + calibrated Awwwards-jury vision critic (BYOK via ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY) + native team brandon.md and full DESIGN.md (Refero.design, Google Stitch, awesome-design-md) rule enforcement (32k budget with smart section preservation, Do/Don\'t mapping, viewport and Only for: page-type scoping). Returns PASS or FIX with a prioritized, strictly capped blockers list (default max 5) and loop_guidance.',
+      'Run a full Brandon acceptance audit: headless Chrome launch gates + desktop/mobile scroll filmstrips + deterministic and vision-checked team brandon.md / DESIGN.md rule enforcement + calibrated Awwwards-jury vision critic (BYOK via ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY). Separates blocking failures (blockers) from optional craft advice (advisory_notes). Default gate_mode "ship" blocks on failed gates, critical brand rules, and critical visual defects while reporting score & craft polish as advisory; pass gate_mode "award" (or an explicit threshold) to also gate on the calibrated score.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -122,6 +133,11 @@ export const MCP_TOOLS = [
         cwd: {
           type: 'string',
           description: 'Working directory for rules auto-discovery and relative paths (defaults to server cwd).',
+        },
+        gate_mode: {
+          type: 'string',
+          enum: SUPPORTED_GATE_MODES,
+          description: `Verdict gating mode: "ship" (default when threshold is omitted — blocks on failed gates, critical brand rules, and critical visual defects; keeps craft score & taste notes advisory) or "award" (also fails below threshold; auto-selected when threshold is provided).`,
         },
         provider: {
           type: 'string',
@@ -143,7 +159,7 @@ export const MCP_TOOLS = [
           type: 'number',
           minimum: 1,
           maximum: 10,
-          description: 'Minimum weighted score required for PASS (default: 6.46).',
+          description: `Minimum weighted score required for PASS in award mode (default reference: ${DEFAULT_THRESHOLD}). Supplying an explicit threshold activates gate_mode="award" unless gate_mode="ship" is set.`,
         },
         max_blockers: {
           type: 'integer',
@@ -257,7 +273,39 @@ export async function runInitRules(args = {}) {
   });
 }
 
+function mergeBrandViolations(deterministic = [], modelViolations = []) {
+  const merged = [];
+  const seen = new Set();
+  for (const v of [...deterministic, ...modelViolations]) {
+    if (!v || typeof v !== 'object') continue;
+    const key = `${String(v.rule || '').toLowerCase().trim()}|${String(v.observation || '')
+      .toLowerCase()
+      .trim()
+      .slice(0, 90)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(v);
+  }
+  return merged;
+}
+
+function formatRulesAppliedMeta(brandRules, cwd) {
+  return {
+    active: Boolean(brandRules?.active),
+    source: brandRules?.source || 'none',
+    path: brandRules?.path ? formatPublicPath(brandRules.path, { cwd }) : null,
+    files:
+      Array.isArray(brandRules?.paths) && brandRules.paths.length > 0
+        ? brandRules.paths.map((p) => formatPublicPath(p, { cwd }))
+        : brandRules?.path
+          ? [formatPublicPath(brandRules.path, { cwd })]
+          : [],
+    layered: Boolean(brandRules?.layered),
+  };
+}
+
 export async function runGates(args = {}) {
+  const cwd = path.resolve(String(args.cwd || process.cwd()));
   const maxBlockers = Number.isFinite(Number(args.max_blockers))
     ? Math.max(1, Math.min(20, Math.round(Number(args.max_blockers))))
     : DEFAULT_MAX_BLOCKERS;
@@ -265,6 +313,12 @@ export async function runGates(args = {}) {
   const legal = args.legal ?? DEFAULT_LEGAL;
   const region = args.region ?? DEFAULT_REGION;
   const requireWebfonts = Boolean(args.require_webfonts);
+
+  // Discover brand rules before launching Chrome so an explicit missing rules_path fails fast
+  const brandRules = discoverBrandRules({
+    rulesPath: args.rules_path || null,
+    cwd,
+  });
 
   const { report, durationMs, widths } = await runBundledAudit({
     url: args.url,
@@ -284,10 +338,12 @@ export async function runGates(args = {}) {
     region,
     requireWebfonts,
   });
-  const verdict = gatesFailed.length === 0 ? 'PASS' : 'FIX';
+  const primaryScreen = `w${widths[0] || DEFAULT_WIDTHS[0]}-top.jpg`;
+  const brandViolations = checkDeterministicBrandRules(brandRules, report, primaryScreen);
+  const verdict = gatesFailed.length === 0 && brandViolations.length === 0 ? 'PASS' : 'FIX';
   const blockers =
     verdict === 'FIX'
-      ? buildBlockers({ gatesFailed, maxBlockers })
+      ? buildBlockers({ gatesFailed, brandViolations, maxBlockers })
       : [];
 
   const wpo = report.dev?.wpo || {};
@@ -304,6 +360,8 @@ export async function runGates(args = {}) {
     gates_checked: gatesChecked,
     gates_summary: gatesSummary,
     gates_failed: gatesFailed,
+    brand_violations: brandViolations,
+    rules_applied: formatRulesAppliedMeta(brandRules, cwd),
     blockers,
     anti_slop_2026: report.fingerprint?.antiSlop2026 ?? null,
     defects_count: Array.isArray(report.defects) ? report.defects.length : 0,
@@ -325,7 +383,7 @@ export async function runGates(args = {}) {
     loop_guidance:
       verdict === 'PASS'
         ? 'All deterministic Launch Gates passed. Run brandon_audit for calibrated visual and brand-rule evaluation.'
-        : `FIX required. Resolve ONLY the ${blockers.length} failed launch gate(s) listed in blockers and re-run brandon_gates (at most 2 fix iterations).`,
+        : `FIX required. Resolve ONLY the ${blockers.length} blocking issue(s) listed in blockers and re-run brandon_gates (at most 2 fix iterations).`,
     duration_ms: durationMs,
   };
 }
@@ -347,9 +405,15 @@ export async function runAudit(
   const cwd = path.resolve(String(args.cwd || process.cwd()));
   const dryRun = Boolean(args.dry_run);
   const ensemble = Boolean(args.ensemble);
-  const threshold = Number.isFinite(Number(args.threshold))
-    ? Number(args.threshold)
-    : DEFAULT_THRESHOLD;
+  const explicitThreshold =
+    args.threshold !== undefined &&
+    args.threshold !== null &&
+    args.threshold !== '' &&
+    Number.isFinite(Number(args.threshold))
+      ? Number(args.threshold)
+      : undefined;
+  // Validate gate_mode before launching Chrome so invalid CLI flags fail fast
+  const gateMode = normalizeGateMode(args.gate_mode, explicitThreshold);
   const maxBlockers = Number.isFinite(Number(args.max_blockers))
     ? Math.max(1, Math.min(20, Math.round(Number(args.max_blockers))))
     : DEFAULT_MAX_BLOCKERS;
@@ -537,7 +601,19 @@ export async function runAudit(
       }
     }
 
-    const evaluation = aggregateEnsembleEvaluations(successes.map((s) => s.parsed));
+    const aggregated = aggregateEnsembleEvaluations(successes.map((s) => s.parsed));
+    const deterministicBrandViolations = checkDeterministicBrandRules(
+      brandRules,
+      auditSummary,
+      allowedFilenames[0] || 'w1440-top.jpg'
+    );
+    const evaluation = {
+      ...aggregated,
+      brand_violations: mergeBrandViolations(
+        deterministicBrandViolations,
+        aggregated.brand_violations || []
+      ),
+    };
 
     let promptTokens = 0;
     let completionTokens = 0;
@@ -583,7 +659,8 @@ export async function runAudit(
       evaluation,
       brandRules,
       cwd,
-      threshold,
+      threshold: explicitThreshold,
+      gateMode,
       maxBlockers,
       usage,
       evidence: evidenceMeta,

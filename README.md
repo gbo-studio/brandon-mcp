@@ -59,9 +59,9 @@ Works on staging URLs, production domains (`https://yoursite.com`), or local dev
 
 See the interactive step-by-step audit loop live on [getbrandon.io](https://getbrandon.io/#proof).
 
-### Blind calibration benchmark (30 sites, 5 models)
+### Blind calibration benchmark (30 live sites, 5 vision models, 298 runs)
 
-In a blind 30-site, 5-model benchmark across 150 award-vs-AI pairs, the calibrated Brandon critic separated every pair (`150/150`, `1.000 ROC-AUC`). In head-to-head builds, `$2/$10` workhorse models guided by Brandon beat raw `$8/$40` frontier flagships without a critic loop.
+In a blind 30-site, 5-model benchmark (`298/300` runs across 15 award winners, 10 AI builds, and 5 SaaS products), the calibrated Brandon critic separated every award-vs-AI pair (`150/150`, `1.000 ROC-AUC`, Spearman `rho = 0.633`, `90.0%` vs `70.8%` unprompted human rank agreement; calibrated award cutoff `6.46`). In head-to-head builds, `$2/$10` workhorse models guided by Brandon beat raw `$8/$40` frontier flagships without a critic loop.
 
 *Independent tool calibrated against public web design standards; not affiliated with or endorsed by Awwwards.*
 
@@ -205,19 +205,20 @@ Checks:
 - **Assets & runtime:** uncaught JS exceptions, broken images, unloaded webfonts (`require_webfonts: true`)
 - **Unfinished copy:** `Lorem ipsum`, `TODO`, `href="#"`, leaked template placeholders (`{{...}}`, `[PLACEHOLDER]`, `[object Object]`, `undefined`/`NaN`)
 - **Anti-Slop 2026 signals:** per-viewport type-scale bloat, micro type steps, repeated split section headers, CTA accent proliferation, accent-role overload, inline SVG UI mockups, decorative UI emojis
+- **Deterministic brand rules (`--rules` / auto-discovered `brandon.md` & `DESIGN.md`):** catches banned fonts, banned hex colors, drop shadows, glass/blur, generic pill badges, and gradients directly in Chrome DOM geometry (`$0`, no LLM)
 - **Optional site checks (`site: true`):** 404 status, legal/privacy pages, `robots.txt`, `sitemap.xml`, `og:image`, and pre-consent third-party requests
 
 ### 2. `brandon_audit`
 
 Full visual + design-contract acceptance audit combining:
-1. All deterministic `brandon_gates` checks plus desktop (`1440px`) and mobile (`390px`) deduplicated scroll filmstrips.
+1. All deterministic `brandon_gates` checks (including deterministic `brandon.md`/`DESIGN.md` rule enforcement) plus desktop (`1440px`) and mobile (`390px`) deduplicated scroll filmstrips.
 2. Calibrated band-first vision scoring via BYOK — auto-detects any configured key (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY` / `GOOGLE_API_KEY`, typically `~$0.05–$0.10` per run). Pass `provider` to pin one explicitly, or `ensemble: true` to average multiple independent vision models in parallel (via OpenRouter or 2+ direct provider keys).
-3. Automatic enforcement of `./brandon.md`, `./.brandon/rules.md`, or `./DESIGN.md`.
+3. **Block vs. Advise (`gate: "ship"` default, or `"award"`):** In default `ship` mode, `verdict` is `"FIX"` only on failed launch gates, critical brand-contract violations, or critical visual defects — while craft suggestions appear cleanly in `advisory_notes` without falsely blocking clean commercial pages. Use `gate: "award"` to also require `score >= threshold` (default `6.46`).
 
 Output contract:
-- `verdict`: `"PASS"` or `"FIX"` (requires `0` failed launch gates, `0` critical brand violations, and `score >= threshold`, default `6.46`)
-- `score`, `threshold`, `tier`, `jury_band`, `craft_cap`, `pillars`, `dev_criteria`, `anti_slop_2026`, `summary`
-- `gates_checked`, `gates_summary`, `gates_failed`, `brand_violations`, `blockers` (strictly capped at `max_blockers`, default `5`; empty on `PASS`), `advisory_notes`, `loop_guidance`, `usage`
+- `verdict`: `"PASS"` or `"FIX"` (`gate: "ship"` blocks on gates, critical brand rules, and critical defects; `gate: "award"` also requires `score >= threshold`, default `6.46`)
+- `gate`, `score`, `threshold`, `tier`, `jury_band`, `craft_cap`, `pillars`, `dev_criteria`, `anti_slop_2026`, `summary`
+- `gates_checked`, `gates_summary`, `gates_failed`, `brand_violations`, `blockers` (strictly capped at `max_blockers`, default `5`; empty on `PASS`, guaranteed non-empty on `FIX`), `advisory_notes`, `loop_guidance`, `usage`
 
 Pass `dry_run: true` to test the full pipeline with real headless Chrome evidence and a local `$0` simulated critic.
 
@@ -234,11 +235,11 @@ npx getbrandon install [--providers=claude,cursor,copilot,codex,all] [--scan] [-
 # Manage local BYOK vision API keys (masked prompt, chmod 600, zero shell history)
 npx getbrandon auth [status|clear] [--provider=anthropic|openai|gemini|openrouter] [--stdin] [--json]
 
-# Deterministic launch gates (free, no API key)
-npx getbrandon gates https://yoursite.com [--widths=1440,390] [--region=eu|none] [--site] [--require-webfonts] [--json]
+# Deterministic launch gates + brand-contract rules (free, no API key)
+npx getbrandon gates https://yoursite.com [--widths=1440,390] [--region=eu|none] [--rules=./brandon.md] [--site] [--require-webfonts] [--json]
 
 # Full visual + brand-rules acceptance audit (BYOK: Anthropic, OpenAI, Gemini, or OpenRouter; or add --dry-run)
-npx getbrandon audit https://yoursite.com [--provider=auto|anthropic|openai|gemini|openrouter] [--model=...] [--rules=./brandon.md] [--threshold=6.46] [--max-blockers=5] [--ensemble] [--keep-evidence=./evidence] [--json]
+npx getbrandon audit https://yoursite.com [--gate=ship|award] [--provider=auto|anthropic|openai|gemini|openrouter] [--model=...] [--rules=./brandon.md] [--threshold=6.46] [--max-blockers=5] [--ensemble] [--keep-evidence=./evidence] [--json]
 
 # Zero-cost local dry run (real headless Chrome + simulated score — no vision API call)
 npx getbrandon audit https://yoursite.com --dry-run --json

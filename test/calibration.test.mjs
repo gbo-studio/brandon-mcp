@@ -57,7 +57,10 @@ test('v1.3 verdict exposes additive tier; template-band scores stay FIX', () => 
     evaluation: { overall_score: 4.1, pillars: { design: 4, usability: 5, creativity: 3, content: 4 } },
   });
   assert.equal(template.verdict, 'FIX');
+  assert.equal(template.gate_mode, 'award');
   assert.equal(template.tier, 'Template');
+  assert.ok(template.blockers.length >= 1, 'FIX verdict must always include at least 1 actionable blocker');
+  assert.equal(template.blockers[0].source, 'score_gap');
   const mint = buildAuditVerdict({
     ...base,
     evaluation: { overall_score: 9.0, pillars: { design: 9.3, usability: 8.8, creativity: 9.0, content: 8.6 } },
