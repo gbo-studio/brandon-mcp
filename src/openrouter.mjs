@@ -17,9 +17,14 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+export function isUnexpandedEnvPlaceholder(value) {
+  return /^\$\{[^}]+\}$/.test(String(value || '').trim());
+}
+
 export function resolveOpenRouterApiKey({ env = process.env } = {}) {
   const raw = typeof env?.OPENROUTER_API_KEY === 'string' ? env.OPENROUTER_API_KEY.trim() : '';
-  return raw || null;
+  if (!raw || isUnexpandedEnvPlaceholder(raw)) return null;
+  return raw;
 }
 
 export function estimateCostUsd({

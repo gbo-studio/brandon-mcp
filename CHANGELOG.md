@@ -2,6 +2,14 @@
 
 All notable changes to `getbrandon` are documented in this file.
 
+## [0.5.0] — 2026-12-21
+
+### Added
+- **Multi-provider BYOK vision critic (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` / `GOOGLE_API_KEY`, `OPENROUTER_API_KEY`):** Run `npx getbrandon audit` or `brandon_audit` directly with Anthropic (`claude-sonnet-5-5`), OpenAI (`gpt-6.2-sol`), Google Gemini (`gemini-4-neon`), or OpenRouter (`anthropic/claude-sonnet-5.5`) — zero extra dependencies, native Node `fetch`.
+- **Automatic provider routing & direct multi-key `--ensemble`:** Add `--provider=auto|openrouter|anthropic|openai|gemini` (CLI & MCP). When multiple direct keys are configured, `--ensemble` averages those direct providers without requiring OpenRouter; passing a model ID like `--model=gpt-6.2-sol` routes automatically to its matching provider.
+- **Full Launch Gates checklist:** `npx getbrandon gates` (and `audit` JSON/human output) now displays every evaluated deterministic gate (`14` Page Gates + up to `7` Site Gates with `--site`) with `✓` / `✗` / `–` status and measured details (loaded fonts, contrast checks, sitemap, `og:image`, legal pages), plus structured `gates_checked` and `gates_summary` fields in JSON/MCP responses.
+- **Multi-key MCP config forwarding:** `npx getbrandon install` now forwards all four BYOK env vars (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`) into `.mcp.json`, `.cursor/mcp.json`, and `.vscode/mcp.json`, and ignores unexpanded `${VAR}` template strings safely.
+
 ## [0.4.1] — 2026-12-21
 
 ### Added

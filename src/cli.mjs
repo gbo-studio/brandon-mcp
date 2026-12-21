@@ -42,10 +42,11 @@ GATES OPTIONS:
   --json                     Print structured JSON output
 
 AUDIT OPTIONS:
+  --provider=auto            LLM provider: auto|openrouter|anthropic|openai|gemini (default: auto)
   --rules=path               Explicit brandon.md or DESIGN.md rules file (default: auto-discover)
   --cwd=dir                  Working directory for rules discovery (default: current dir)
-  --model=id                 OpenRouter model ID (default: BRANDON_MODEL or ${DEFAULT_MODEL})
-  --ensemble                 Run 3-model calibrated ensemble and average scores
+  --model=id                 Model ID override (default: BRANDON_MODEL or provider default)
+  --ensemble                 Run calibrated multi-model ensemble (OpenRouter or 2+ direct keys)
   --threshold=6.46           Minimum weighted score for PASS (default: ${DEFAULT_THRESHOLD})
   --max-blockers=5           Strict cap on returned blockers (default: ${DEFAULT_MAX_BLOCKERS})
   --widths=1440,390          Viewport widths in px (default: ${DEFAULT_WIDTHS.join(',')})
@@ -53,12 +54,18 @@ AUDIT OPTIONS:
   --site                     Include site-wide launch gates
   --legal=auto|de|none       Legal page requirement for --site (default: auto)
   --require-webfonts         Fail if no custom webfont loads
-  --reasoning-effort=low     OpenRouter reasoning effort: low|medium|high|none
+  --reasoning-effort=low     Reasoning effort (OpenRouter/OpenAI/Gemini): low|medium|high|none
   --dry-run                  Capture real Chrome evidence; simulate vision critic at $0 cost
   --keep-evidence=dir        Preserve captured screenshots & audit.json in dir
   --timeout=25000            Per-navigation timeout in ms (default: 25000)
   --chrome=/path/to/chrome   Explicit Chrome/Chromium binary path
   --json                     Print structured JSON output
+
+API KEYS (BYOK for audit — gates need none):
+  ANTHROPIC_API_KEY          Direct Anthropic API (default: claude-sonnet-5-5)
+  OPENAI_API_KEY             Direct OpenAI API (default: gpt-6.2-sol)
+  GEMINI_API_KEY             Direct Google Gemini API (or GOOGLE_API_KEY; default: gemini-4-neon)
+  OPENROUTER_API_KEY         OpenRouter multi-model gateway (default: ${DEFAULT_MODEL})
 
 INIT OPTIONS (init / init-rules):
   --dir=.                    Target directory for brandon.md (default: current dir)
@@ -141,15 +148,102 @@ function parseOptionalFloat(raw, name) {
   return n;
 }
 
-function formatGatesHuman(res) {
+function canUseColor(stream, env = process.env) {
+  if (!stream || !stream.isTTY) return false;
+  if (env?.NO_COLOR !== undefined && env.NO_COLOR !== '') return false;
+  if (String(env?.TERM || '').toLowerCase() === 'dumb') return false;
+  return true;
+}
+
+function formatDuration(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n < 0) return '0ms';
+  if (n < 1000) return `${Math.round(n)}ms`;
+  return `${(n / 1000).toFixed(1)}s`;
+}
+
+function formatGatesChecklist(gatesChecked, { useColor = false } = {}) {
+  if (!Array.isArray(gatesChecked) || gatesChecked.length === 0) return [];
+  const c = useColor
+    ? {
+        reset: '\x1b[0m',
+        dim: '\x1b[2m',
+        bold: '\x1b[1m',
+        green: '\x1b[32m',
+        red: '\x1b[31m',
+      }
+    : { reset: '', dim: '', bold: '', green: '', red: '' };
+
+  const groups = [
+    { scope: 'page', title: 'Page Gates' },
+    { scope: 'site', title: 'Site Gates' },
+  ];
+
+  const maxLabelLen = Math.max(
+    24,
+    ...gatesChecked.map((g) => String(g.label || g.id || '').length)
+  );
+  const padWidth = maxLabelLen + 2;
+
+  const lines = [];
+  for (const group of groups) {
+    const items = gatesChecked.filter((g) => g.scope === group.scope);
+    if (items.length === 0) continue;
+    const passed = items.filter((g) => g.status === 'pass').length;
+    const evaluated = items.filter((g) => g.status !== 'skipped').length;
+    const skipped = items.length - evaluated;
+    const headerCount =
+      skipped > 0 ? `${passed}/${evaluated}, ${skipped} skipped` : `${passed}/${evaluated}`;
+
+    lines.push('', `${c.bold}${group.title} (${headerCount}):${c.reset}`);
+    for (const g of items) {
+      const label = String(g.label || g.id).padEnd(padWidth);
+      const detail = String(g.detail || '');
+      if (g.status === 'pass') {
+        lines.push(`  ${c.green}✓${c.reset} ${label}${c.dim}${detail}${c.reset}`);
+      } else if (g.status === 'fail') {
+        lines.push(`  ${c.red}✗${c.reset} ${label}${c.red}${detail}${c.reset}`);
+      } else {
+        lines.push(`  ${c.dim}– ${label}${detail}${c.reset}`);
+      }
+    }
+  }
+  return lines;
+}
+
+function formatGatesHuman(res, { useColor = false } = {}) {
+  const c = useColor
+    ? {
+        reset: '\x1b[0m',
+        bold: '\x1b[1m',
+        green: '\x1b[32m',
+        red: '\x1b[31m',
+      }
+    : { reset: '', bold: '', green: '', red: '' };
+
+  const verdictColored =
+    res.verdict === 'PASS'
+      ? `${c.bold}${c.green}${res.verdict}${c.reset}`
+      : `${c.bold}${c.red}${res.verdict}${c.reset}`;
+
+  const summary = res.gates_summary;
+  const countsPart = summary
+    ? `Passed: ${summary.passed}/${summary.total}${summary.failed > 0 ? ` | Failed: ${summary.failed}` : ''}${summary.skipped > 0 ? ` | Skipped: ${summary.skipped}` : ''}`
+    : `Failed gates: ${res.gates_failed.length}`;
+
   const lines = [
-    `Brandon Launch Gates: ${res.verdict}`,
+    `Brandon Launch Gates: ${verdictColored}`,
     `URL: ${res.url}`,
-    `Widths: ${res.widths.join(', ')}px | Failed gates: ${res.gates_failed.length} | Duration: ${res.duration_ms}ms`,
+    `Widths: ${res.widths.join(', ')}px | ${countsPart} | Duration: ${formatDuration(res.duration_ms)}`,
   ];
 
   if (res.capture_status && res.capture_status !== 'ok') {
     lines.push(`Capture: ${res.capture_status.toUpperCase()}`);
+  }
+
+  const checklistLines = formatGatesChecklist(res.gates_checked, { useColor });
+  if (checklistLines.length > 0) {
+    lines.push(...checklistLines);
   }
 
   if (res.blockers.length > 0) {
@@ -158,7 +252,7 @@ function formatGatesHuman(res) {
       lines.push(`  ${idx + 1}. [${b.severity.toUpperCase()}] (${b.gate_id || b.source} @ ${b.screen}) ${b.defect}`);
       lines.push(`     Fix: ${b.fix}`);
     });
-  } else {
+  } else if (checklistLines.length === 0) {
     lines.push('', 'All Launch Gates passed.');
   }
 
@@ -169,7 +263,7 @@ function formatGatesHuman(res) {
 
   const nextHint =
     res.verdict === 'PASS'
-      ? `Run full visual & brand audit: npx getbrandon audit ${res.url} (needs OPENROUTER_API_KEY, or add --dry-run)`
+      ? `Run full visual & brand audit: npx getbrandon audit ${res.url} (BYOK: ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY — or add --dry-run)`
       : `Fix ONLY the ${res.blockers.length} failed gate(s) above, then re-run: npx getbrandon gates ${res.url}`;
   lines.push('', `Next: ${nextHint}`);
   return `${lines.join('\n')}\n`;
@@ -184,6 +278,13 @@ function formatAuditHuman(res) {
     res.usage?.cost_usd !== null && res.usage?.cost_usd !== undefined
       ? `$${res.usage.cost_usd.toFixed(4)}`
       : 'n/a';
+  const providersLabel =
+    Array.isArray(res.usage?.providers) && res.usage.providers.length > 0
+      ? `Providers: ${res.usage.providers.join(', ')} | `
+      : '';
+  const gatesSummaryLine = res.gates_summary
+    ? `Launch Gates: ${res.gates_summary.passed}/${res.gates_summary.total} passed${res.gates_summary.failed > 0 ? ` (${res.gates_summary.failed} failed)` : ''}`
+    : null;
 
   const lines = [
     `Brandon Audit: ${res.verdict}${res.dry_run ? ' [DRY-RUN]' : ''}`,
@@ -191,8 +292,9 @@ function formatAuditHuman(res) {
     ...(res.capture_status && res.capture_status !== 'ok' ? [`Capture: ${res.capture_status.toUpperCase()}`] : []),
     `Score: ${res.score} / 10 (threshold ${res.threshold}) | Band: ${res.jury_band}`,
     `Pillars: Design ${p.design ?? '-'} | Usability ${p.usability ?? '-'} | Creativity ${p.creativity ?? '-'} | Content ${p.content ?? '-'}`,
+    ...(gatesSummaryLine ? [gatesSummaryLine] : []),
     `Rules: ${rulesLabel}`,
-    `Models: ${(res.usage?.models || []).join(', ')} | Cost: ${costLabel} | Latency: ${res.usage?.latency_ms ?? 0}ms`,
+    `${providersLabel}Models: ${(res.usage?.models || []).join(', ')} | Cost: ${costLabel} | Latency: ${formatDuration(res.usage?.latency_ms ?? 0)}`,
     '',
     `Summary: ${res.summary}`,
   ];
@@ -258,7 +360,7 @@ function formatInstallHuman(res) {
     'Next steps:',
     '  1. Reload your coding agent so it picks up the "brandon" MCP server.',
     '  2. Run free launch gates:  npx getbrandon gates https://yoursite.com',
-    '  3. Optional visual audit:  export OPENROUTER_API_KEY="sk-or-..." && npx getbrandon audit https://yoursite.com'
+    '  3. Optional visual audit:  export ANTHROPIC_API_KEY=... (or OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY) && npx getbrandon audit https://yoursite.com'
   );
   return `${lines.join('\n')}\n`;
 }
@@ -358,7 +460,11 @@ export async function runCli(
         progress.stop();
       }
 
-      stdout.write(flags.json ? `${JSON.stringify(result, null, 2)}\n` : formatGatesHuman(result));
+      stdout.write(
+        flags.json
+          ? `${JSON.stringify(result, null, 2)}\n`
+          : formatGatesHuman(result, { useColor: canUseColor(stdout, env) })
+      );
       return result.verdict === 'PASS' ? 0 : 1;
     }
 
@@ -366,6 +472,7 @@ export async function runCli(
       const { positionals, flags } = parseCliArgs(argv.slice(1), {
         booleanFlags: new Set(['json', 'ensemble', 'dry-run', 'site', 'require-webfonts']),
         valueFlags: new Set([
+          'provider',
           'rules',
           'cwd',
           'model',
@@ -400,6 +507,7 @@ export async function runCli(
         result = await runAudit(
           {
             url,
+            provider: flags.provider,
             rules_path: flags.rules,
             cwd: flags.cwd,
             model: flags.model,
@@ -429,11 +537,20 @@ export async function runCli(
                   initialLabel: `capturing evidence · ${targetLabel} (${widthsLabel}px${siteTag})`,
                 });
               } else if (event?.stage === 'critic') {
+                const targetList = Array.isArray(event.targets) ? event.targets : [];
                 const modelList = Array.isArray(event.models) ? event.models : [];
-                const modelTag =
-                  modelList.length > 1
-                    ? `${modelList.length}-model ensemble`
-                    : (modelList[0] || DEFAULT_MODEL).split('/').pop();
+                let modelTag;
+                if (targetList.length > 1 || modelList.length > 1) {
+                  modelTag = `${Math.max(targetList.length, modelList.length)}-model ensemble`;
+                } else if (targetList.length === 1) {
+                  const t = targetList[0];
+                  const shortModel = String(t.model || DEFAULT_MODEL).split('/').pop();
+                  modelTag = t.provider && t.provider !== 'openrouter'
+                    ? `${t.provider}/${shortModel}`
+                    : shortModel;
+                } else {
+                  modelTag = (modelList[0] || DEFAULT_MODEL).split('/').pop();
+                }
                 const label = `vision critic · ${modelTag}${event.dryRun ? ' (dry-run)' : ''}`;
                 if (progress) {
                   progress.update(label);

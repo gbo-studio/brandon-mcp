@@ -88,7 +88,17 @@ test('MCP stdio end-to-end: initialize (2024-11-05 & 2025-03-26), tools/list, an
 
   const child = spawn(process.execPath, [BIN_PATH], {
     stdio: ['pipe', 'pipe', 'pipe'],
-    env: { ...process.env, TMPDIR: serverTmpDir, TEMP: serverTmpDir, TMP: serverTmpDir, OPENROUTER_API_KEY: '' },
+    env: {
+      ...process.env,
+      TMPDIR: serverTmpDir,
+      TEMP: serverTmpDir,
+      TMP: serverTmpDir,
+      OPENROUTER_API_KEY: '',
+      ANTHROPIC_API_KEY: '',
+      OPENAI_API_KEY: '',
+      GEMINI_API_KEY: '',
+      GOOGLE_API_KEY: '',
+    },
   });
   const client = new McpStdioClient(child);
 

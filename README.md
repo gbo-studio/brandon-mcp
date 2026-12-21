@@ -27,7 +27,7 @@ npx getbrandon install
 # Run deterministic Launch Gates on any live or local URL (free, no API key)
 npx getbrandon gates https://yoursite.com
 
-# Run full visual + brand-rules acceptance audit (BYOK OpenRouter, ~$0.05–$0.10/run)
+# Run full visual + brand-rules acceptance audit (BYOK: Anthropic, OpenAI, Gemini, or OpenRouter)
 npx getbrandon audit https://yoursite.com
 
 # Scaffold a starter brandon.md design contract
@@ -39,7 +39,7 @@ Works on staging URLs, production domains (`https://yoursite.com`), or local dev
 ## Why Brandon?
 
 - **Tests rendered pixels, not just source code:** Static CSS linters pass broken layouts (`0` warnings) while headings collide under sticky headers or mobile overflows clip off-screen. Brandon measures real Chrome geometry plus scroll screenshots.
-- **Zero context bloat & predictable cost:** Deterministic `gates` costs `$0` and needs no API key. Full visual `audit` runs out-of-band via BYOK OpenRouter for `~$0.05–$0.10` per run—without burning 200k tokens inside your coding agent's conversation window.
+- **Zero context bloat & predictable cost:** Deterministic `gates` costs `$0` and needs no API key. Full visual `audit` runs out-of-band via BYOK (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, or `OPENROUTER_API_KEY`) for `~$0.05–$0.10` per run—without burning 200k tokens inside your coding agent's conversation window.
 - **No alert fatigue (`<= 5` blockers):** Every failed run prioritizes `gates -> brand rules -> visual craft` and caps output at 5 concrete fixes with explicit stop guidance (`max 2 iterations`).
 - **Respects intentional craft (`## Intentional Exceptions`):** Pair strict rules with `ALLOW:` / `EXCEPTION:` carve-outs so deliberate art direction is never penalized as generic AI slop.
 - **Drop-in `DESIGN.md` compatible:** Automatically detects `./brandon.md`, `./.brandon/rules.md`, or `./DESIGN.md` (compatible with Dembrandt, Google Stitch, Refero.design, Impeccable, or custom design systems).
@@ -66,7 +66,7 @@ In a blind 30-site, 5-model benchmark across 150 award-vs-AI pairs, the calibrat
 
 - **Node.js 22+** (zero runtime npm dependencies)
 - **Local Chrome or Chromium** (auto-detected on macOS, Linux, and Windows, or set `CHROME_PATH`)
-- **Optional `OPENROUTER_API_KEY`** for `audit` vision scoring (`gates`, `install`, `init`, and `audit --dry-run` need no API key)
+- **Optional BYOK API key** for `audit` vision scoring — set any one of `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` (or `GOOGLE_API_KEY`), or `OPENROUTER_API_KEY` (`gates`, `install`, `init`, and `audit --dry-run` need no API key)
 
 ## MCP Setup
 
@@ -102,7 +102,10 @@ npx getbrandon install --dry-run
       "command": "npx",
       "args": ["-y", "getbrandon"],
       "env": {
-        "OPENROUTER_API_KEY": "${OPENROUTER_API_KEY}"
+        "ANTHROPIC_API_KEY": "${ANTHROPIC_API_KEY:-}",
+        "OPENAI_API_KEY": "${OPENAI_API_KEY:-}",
+        "GEMINI_API_KEY": "${GEMINI_API_KEY:-}",
+        "OPENROUTER_API_KEY": "${OPENROUTER_API_KEY:-}"
       }
     }
   }
@@ -120,6 +123,9 @@ npx getbrandon install --dry-run
       "command": "npx",
       "args": ["-y", "getbrandon"],
       "env": {
+        "ANTHROPIC_API_KEY": "${env:ANTHROPIC_API_KEY}",
+        "OPENAI_API_KEY": "${env:OPENAI_API_KEY}",
+        "GEMINI_API_KEY": "${env:GEMINI_API_KEY}",
         "OPENROUTER_API_KEY": "${env:OPENROUTER_API_KEY}"
       }
     }
@@ -139,6 +145,9 @@ npx getbrandon install --dry-run
       "command": "npx",
       "args": ["-y", "getbrandon"],
       "env": {
+        "ANTHROPIC_API_KEY": "${env:ANTHROPIC_API_KEY}",
+        "OPENAI_API_KEY": "${env:OPENAI_API_KEY}",
+        "GEMINI_API_KEY": "${env:GEMINI_API_KEY}",
         "OPENROUTER_API_KEY": "${env:OPENROUTER_API_KEY}"
       }
     }
@@ -177,13 +186,13 @@ Checks:
 
 Full visual + design-contract acceptance audit combining:
 1. All deterministic `brandon_gates` checks plus desktop (`1440px`) and mobile (`390px`) deduplicated scroll filmstrips.
-2. Calibrated band-first vision scoring via BYOK OpenRouter (`OPENROUTER_API_KEY`, default `anthropic/claude-sonnet-5.5`, typically `~$0.05–$0.10` per run). Pass `ensemble: true` to average 3 independent vision models in parallel.
+2. Calibrated band-first vision scoring via BYOK — auto-detects any configured key (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY` / `GOOGLE_API_KEY`, typically `~$0.05–$0.10` per run). Pass `provider` to pin one explicitly, or `ensemble: true` to average multiple independent vision models in parallel (via OpenRouter or 2+ direct provider keys).
 3. Automatic enforcement of `./brandon.md`, `./.brandon/rules.md`, or `./DESIGN.md`.
 
 Output contract:
 - `verdict`: `"PASS"` or `"FIX"` (requires `0` failed launch gates, `0` critical brand violations, and `score >= threshold`, default `6.46`)
 - `score`, `threshold`, `tier`, `jury_band`, `craft_cap`, `pillars`, `dev_criteria`, `anti_slop_2026`, `summary`
-- `gates_failed`, `brand_violations`, `blockers` (strictly capped at `max_blockers`, default `5`; empty on `PASS`), `advisory_notes`, `loop_guidance`, `usage`
+- `gates_checked`, `gates_summary`, `gates_failed`, `brand_violations`, `blockers` (strictly capped at `max_blockers`, default `5`; empty on `PASS`), `advisory_notes`, `loop_guidance`, `usage`
 
 Pass `dry_run: true` to test the full pipeline with real headless Chrome evidence and a local `$0` simulated critic.
 
@@ -200,8 +209,8 @@ npx getbrandon install [--providers=claude,cursor,copilot,codex,all] [--with-rul
 # Deterministic launch gates (free, no API key)
 npx getbrandon gates https://yoursite.com [--widths=1440,390] [--region=eu|none] [--site] [--require-webfonts] [--json]
 
-# Full visual + brand-rules acceptance audit (requires OPENROUTER_API_KEY unless --dry-run)
-npx getbrandon audit https://yoursite.com [--rules=./brandon.md] [--threshold=6.46] [--max-blockers=5] [--ensemble] [--keep-evidence=./evidence] [--json]
+# Full visual + brand-rules acceptance audit (BYOK: Anthropic, OpenAI, Gemini, or OpenRouter; or add --dry-run)
+npx getbrandon audit https://yoursite.com [--provider=auto|anthropic|openai|gemini|openrouter] [--model=...] [--rules=./brandon.md] [--threshold=6.46] [--max-blockers=5] [--ensemble] [--keep-evidence=./evidence] [--json]
 
 # Zero-cost local dry run (real headless Chrome + simulated vision critic)
 npx getbrandon audit https://yoursite.com --dry-run --json
@@ -248,7 +257,7 @@ Key capabilities:
 
 ## GitHub Actions PR Gate
 
-Copy [`examples/brandon-pr-gate.yml`](https://github.com/gbo-studio/brandon-mcp/blob/main/examples/brandon-pr-gate.yml) to `.github/workflows/brandon-pr-gate.yml`. Add `OPENROUTER_API_KEY` as a repository secret if you want full vision audits in CI (omit it to run deterministic Launch Gates for free):
+Copy [`examples/brandon-pr-gate.yml`](https://github.com/gbo-studio/brandon-mcp/blob/main/examples/brandon-pr-gate.yml) to `.github/workflows/brandon-pr-gate.yml`. Add any one BYOK key (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY`) as a repository secret if you want full vision audits in CI (omit all keys to run deterministic Launch Gates for free):
 
 ```yaml
 name: Brandon PR Gate
@@ -262,6 +271,9 @@ jobs:
     runs-on: ubuntu-latest
     env:
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -279,7 +291,7 @@ jobs:
         run: npx -y getbrandon gates http://localhost:4173 --widths=1440,390 --json
 
       - name: Run Brandon Acceptance Audit
-        if: env.OPENROUTER_API_KEY != ''
+        if: env.OPENROUTER_API_KEY != '' || env.ANTHROPIC_API_KEY != '' || env.OPENAI_API_KEY != '' || env.GEMINI_API_KEY != ''
         run: |
           npx -y getbrandon audit http://localhost:4173 \
             --threshold=6.46 \
@@ -295,7 +307,7 @@ We prefer clear engineering boundaries over hype:
 - **~6.6–7.0/10 craft ceiling without authentic brand assets:** Brandon stops broken layouts, contrast defects, placeholder leaks, and generic AI slop—it cannot substitute for real product photography, custom illustration, or bespoke art direction. Sites relying purely on stock imagery or procedural placeholders intentionally cap below award-tier scores.
 - **Cookie walls & bot protection on live third-party sites:** Auditing unauthenticated third-party URLs behind strict EU/GDPR overlays or aggressive bot walls captures what a first-time headless browser sees. Brandon flags these explicitly via `capture_status` (`obscured` / `blocked`) and `warnings`, but cannot bypass WAFs or click through arbitrary consent flows automatically yet. For reliable gates, target your own staging, preview, or local build URLs.
 - **Signature patterns need a contract (`brandon.md` / `DESIGN.md`):** Without a brand contract, strict anti-template heuristics can occasionally flag deliberate signature UI patterns (for example, an original SaaS bento showcase or subtle ambient background typography). Adding a 3-line `## Intentional Exceptions` section resolves this cleanly.
-- **Local Chrome + BYOK key for visual scoring:** Deterministic `gates` runs offline for free with local Chrome/Chromium; full `audit` vision scoring requires an `OPENROUTER_API_KEY` (`~$0.05–$0.10` per run) and sends captured screenshots to your selected OpenRouter model.
+- **Local Chrome + BYOK key for visual scoring:** Deterministic `gates` runs offline for free with local Chrome/Chromium; full `audit` vision scoring requires one BYOK key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, or `OPENROUTER_API_KEY`, `~$0.05–$0.10` per run) and sends captured screenshots only to your selected provider.
 - **Web pages & scroll views today:** Brandon evaluates rendered web pages (`1440px` and `390px` by default) rather than native mobile apps or authenticated multi-step interactive flows.
 
 ## Roadmap
@@ -310,8 +322,14 @@ Key milestones ahead (see the full [ROADMAP.md](https://github.com/gbo-studio/br
 
 ## Environment Variables
 
-- `OPENROUTER_API_KEY`: OpenRouter API key for BYOK vision scoring in `audit` (never logged or written to disk)
-- `BRANDON_MODEL`: default OpenRouter model ID override (default `anthropic/claude-sonnet-5.5`)
+Set **any one** BYOK key for vision scoring in `audit` (keys are never logged or written to disk; auto-detection order: OpenRouter -> Anthropic -> OpenAI -> Gemini, or override with `--provider=`):
+
+- `ANTHROPIC_API_KEY`: Direct Anthropic API key (default model `claude-sonnet-5-5`)
+- `OPENAI_API_KEY`: Direct OpenAI API key (default model `gpt-6.2-sol`)
+- `GEMINI_API_KEY` (or `GOOGLE_API_KEY`): Direct Google Gemini API key (default model `gemini-4-neon`)
+- `OPENROUTER_API_KEY`: OpenRouter API key (default model `anthropic/claude-sonnet-5.5`; also unlocks 3-model `--ensemble` with a single key)
+- `BRANDON_PROVIDER`: optional default provider override (`auto` | `openrouter` | `anthropic` | `openai` | `gemini`)
+- `BRANDON_MODEL`: optional default model ID override for the active provider
 - `CHROME_PATH`: optional explicit path to Chrome or Chromium binary
 
 ## Security & Privacy

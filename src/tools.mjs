@@ -20,9 +20,10 @@ import {
   selectEvidenceImages,
   summarizeAuditForPrompt,
 } from './evidence.mjs';
-import { callOpenRouterVision, simulateDryRunVision } from './openrouter.mjs';
+import { simulateDryRunVision } from './openrouter.mjs';
 import { formatPublicPath } from './paths.mjs';
 import { buildBrandonCriticPrompts, parseCriticResponse } from './prompts.mjs';
+import { callVisionProvider, resolveAuditTargets } from './providers.mjs';
 import { discoverBrandRules, initRules } from './rules.mjs';
 import {
   cleanupTempEvidenceDir,
@@ -33,6 +34,7 @@ import {
   aggregateEnsembleEvaluations,
   buildAuditVerdict,
   buildBlockers,
+  buildCheckedGates,
   mapAuditGates,
 } from './verdict.mjs';
 
@@ -104,7 +106,7 @@ export const MCP_TOOLS = [
   {
     name: 'brandon_audit',
     description:
-      'Run a full Brandon acceptance audit: headless Chrome launch gates + desktop/mobile scroll filmstrips + calibrated Awwwards-jury vision critic (via BYOK OPENROUTER_API_KEY) + native team brandon.md and full DESIGN.md (Refero.design, Google Stitch, awesome-design-md) rule enforcement (32k budget with smart section preservation, Do/Don\'t mapping, viewport and Only for: page-type scoping). Returns PASS or FIX with a prioritized, strictly capped blockers list (default max 5) and loop_guidance.',
+      'Run a full Brandon acceptance audit: headless Chrome launch gates + desktop/mobile scroll filmstrips + calibrated Awwwards-jury vision critic (BYOK via ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY) + native team brandon.md and full DESIGN.md (Refero.design, Google Stitch, awesome-design-md) rule enforcement (32k budget with smart section preservation, Do/Don\'t mapping, viewport and Only for: page-type scoping). Returns PASS or FIX with a prioritized, strictly capped blockers list (default max 5) and loop_guidance.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -121,15 +123,21 @@ export const MCP_TOOLS = [
           type: 'string',
           description: 'Working directory for rules auto-discovery and relative paths (defaults to server cwd).',
         },
+        provider: {
+          type: 'string',
+          enum: ['auto', 'openrouter', 'anthropic', 'openai', 'gemini'],
+          description:
+            'Vision LLM provider (default: "auto", which selects from available BYOK env vars: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY/GOOGLE_API_KEY; also respects BRANDON_PROVIDER).',
+        },
         model: {
           type: 'string',
           description:
-            'OpenRouter model ID override (precedence: model param -> BRANDON_MODEL env -> anthropic/claude-sonnet-5.5).',
+            'Model ID override (precedence: model param -> BRANDON_MODEL env -> provider default, e.g. claude-sonnet-5-5, gpt-6.2-sol, gemini-4-neon, or anthropic/claude-sonnet-5.5).',
         },
         ensemble: {
           type: 'boolean',
           description:
-            'Run the 3-model calibrated ensemble (claude-sonnet-5.5, gemini-4-neon, gpt-6.2-sol) and average scores (default: false).',
+            'Run the calibrated multi-model ensemble (claude-sonnet-5-5, gemini-4-neon, gpt-6.2-sol) via OpenRouter OR via 2+ direct provider API keys, and average scores (default: false).',
         },
         threshold: {
           type: 'number',
@@ -253,19 +261,28 @@ export async function runGates(args = {}) {
     ? Math.max(1, Math.min(20, Math.round(Number(args.max_blockers))))
     : DEFAULT_MAX_BLOCKERS;
 
+  const legal = args.legal ?? DEFAULT_LEGAL;
+  const region = args.region ?? DEFAULT_REGION;
+  const requireWebfonts = Boolean(args.require_webfonts);
+
   const { report, durationMs, widths } = await runBundledAudit({
     url: args.url,
     widths: args.widths ?? DEFAULT_WIDTHS,
-    region: args.region ?? DEFAULT_REGION,
+    region,
     site: Boolean(args.site),
-    legal: args.legal ?? DEFAULT_LEGAL,
-    requireWebfonts: Boolean(args.require_webfonts),
+    legal,
+    requireWebfonts,
     evidenceDir: null,
     timeoutMs: args.timeout_ms ?? DEFAULT_TIMEOUT_MS,
     chromePath: args.chrome_path ?? null,
   });
 
   const gatesFailed = mapAuditGates(report);
+  const { gates_checked: gatesChecked, gates_summary: gatesSummary } = buildCheckedGates(report, {
+    legal,
+    region,
+    requireWebfonts,
+  });
   const verdict = gatesFailed.length === 0 ? 'PASS' : 'FIX';
   const blockers =
     verdict === 'FIX'
@@ -283,6 +300,8 @@ export async function runGates(args = {}) {
     capture_status: report.captureStatus || 'ok',
     capture_issues: Array.isArray(report.captureIssues) ? report.captureIssues : [],
     widths,
+    gates_checked: gatesChecked,
+    gates_summary: gatesSummary,
     gates_failed: gatesFailed,
     blockers,
     anti_slop_2026: report.fingerprint?.antiSlop2026 ?? null,
@@ -352,12 +371,14 @@ export async function runAudit(
     cwd,
   });
 
-  // Fail fast when live API mode lacks OPENROUTER_API_KEY so we don't waste Chrome capture time
-  if (!dryRun && !(typeof env?.OPENROUTER_API_KEY === 'string' && env.OPENROUTER_API_KEY.trim())) {
-    throw new Error(
-      'OPENROUTER_API_KEY is not set. Export OPENROUTER_API_KEY in your environment, use brandon_gates for zero-key launch gates, or pass dry_run: true (--dry-run).'
-    );
-  }
+  // Resolve provider(s), model(s), and BYOK API key(s) BEFORE launching Chrome so misconfigurations fail fast
+  const targets = resolveAuditTargets({
+    provider: args.provider,
+    model: args.model,
+    ensemble,
+    dryRun,
+    env,
+  });
 
   const keepEvidencePath =
     typeof args.keep_evidence_dir === 'string' && args.keep_evidence_dir.trim()
@@ -371,6 +392,9 @@ export async function runAudit(
 
   const startedAt = Date.now();
   const warnings = [];
+  const legal = args.legal ?? DEFAULT_LEGAL;
+  const region = args.region ?? DEFAULT_REGION;
+  const requireWebfonts = Boolean(args.require_webfonts);
 
   try {
     onProgress?.({
@@ -382,10 +406,10 @@ export async function runAudit(
     const { report: auditReport } = await runBundledAudit({
       url: args.url,
       widths: args.widths ?? DEFAULT_WIDTHS,
-      region: args.region ?? DEFAULT_REGION,
+      region,
       site: Boolean(args.site),
-      legal: args.legal ?? DEFAULT_LEGAL,
-      requireWebfonts: Boolean(args.require_webfonts),
+      legal,
+      requireWebfonts,
       evidenceDir,
       timeoutMs: args.timeout_ms ?? DEFAULT_TIMEOUT_MS,
       chromePath: args.chrome_path ?? null,
@@ -434,36 +458,37 @@ export async function runAudit(
       brandRules,
     });
 
-    const models = resolveModelsForAudit({ model: args.model, ensemble, env });
-
     onProgress?.({
       stage: 'critic',
-      models,
+      models: targets.map((t) => t.model),
+      targets: targets.map((t) => ({ provider: t.provider, model: t.model })),
       dryRun,
     });
 
     const calls = await Promise.allSettled(
-      models.map(async (modelId) => {
-        const callModel = (extraText = '') => dryRun
-          ? simulateDryRunVision({
-              model: modelId,
-              encodedImages,
-              auditSummary,
-              brandRules,
-              system,
-              userText,
-              fallbackPricing: FALLBACK_PRICING_PER_M,
-            })
-          : callOpenRouterVision({
-              model: modelId,
-              system,
-              userText: userText + extraText,
-              encodedImages,
-              reasoningEffort,
-              fallbackPricing: FALLBACK_PRICING_PER_M,
-              env,
-              fetchImpl,
-            });
+      targets.map(async (target) => {
+        const callModel = (extraText = '') =>
+          dryRun
+            ? simulateDryRunVision({
+                model: target.model,
+                encodedImages,
+                auditSummary,
+                brandRules,
+                system,
+                userText,
+                fallbackPricing: FALLBACK_PRICING_PER_M,
+              })
+            : callVisionProvider({
+                provider: target.provider,
+                model: target.model,
+                system,
+                userText: userText + extraText,
+                encodedImages,
+                reasoningEffort,
+                fallbackPricing: FALLBACK_PRICING_PER_M,
+                env,
+                fetchImpl,
+              });
         let res = await callModel();
         let parsed;
         try {
@@ -477,7 +502,7 @@ export async function runAudit(
           parsed = parseCriticResponse(retry.rawText, allowedFilenames, { auditSummary });
           res = { ...retry, usage: mergeUsage(res.usage, retry.usage) };
         }
-        return { modelId, res, parsed };
+        return { provider: target.provider, modelId: target.model, res, parsed };
       })
     );
 
@@ -488,18 +513,24 @@ export async function runAudit(
       if (outcome.status === 'fulfilled') {
         successes.push(outcome.value);
       } else {
-        failures.push({ modelId: models[i], reason: outcome.reason?.message || String(outcome.reason) });
+        failures.push({
+          provider: targets[i].provider,
+          modelId: targets[i].model,
+          reason: outcome.reason?.message || String(outcome.reason),
+        });
       }
     }
 
     if (successes.length === 0) {
-      const details = failures.map((f) => `${f.modelId}: ${f.reason}`).join('; ');
+      const details = failures.map((f) => `${f.provider}/${f.modelId}: ${f.reason}`).join('; ');
       throw new Error(`Vision critic evaluation failed: ${details}`);
     }
 
     if (failures.length > 0) {
       for (const f of failures) {
-        warnings.push(`Ensemble model ${f.modelId} failed and was excluded: ${f.reason}`);
+        warnings.push(
+          `Ensemble model ${f.provider}/${f.modelId} failed and was excluded: ${f.reason}`
+        );
       }
     }
 
@@ -518,9 +549,13 @@ export async function runAudit(
       }
     }
 
+    const providersUsed = [...new Set(successes.map((s) => s.provider))];
+
     const usage = {
+      providers: providersUsed,
       models: successes.map((s) => s.modelId),
       per_model: successes.map((s) => ({
+        provider: s.provider,
         model: s.modelId,
         score: s.parsed.overall_score,
         art_direction_band: s.parsed.art_direction_band ?? null,
@@ -551,6 +586,7 @@ export async function runAudit(
       evidence: evidenceMeta,
       dryRun,
       warnings,
+      gateOptions: { legal, region, requireWebfonts },
     });
   } finally {
     if (isTempDir) {

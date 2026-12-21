@@ -50,11 +50,18 @@ test('CLI exit codes & JSON contract for init-rules, gates, and audit --dry-run'
     assert.equal(gatesPass.code, 0, gatesPass.stderr);
     const gatesPassJson = JSON.parse(gatesPass.stdout);
     assert.equal(gatesPassJson.verdict, 'PASS');
+    assert.equal(gatesPassJson.gates_checked.length, 14);
+    assert.equal(gatesPassJson.gates_summary.passed, 14);
+    assert.equal(gatesPassJson.gates_summary.failed, 0);
 
-    // 2b. human gates PASS output prints runnable CLI audit command instead of MCP tool name
+    // 2b. human gates PASS output prints full gate checklist + runnable CLI audit command
     const gatesPassHuman = await runBin(['gates', fixture.passUrl, '--widths=1440']);
     assert.equal(gatesPassHuman.code, 0, gatesPassHuman.stderr);
+    assert.match(gatesPassHuman.stdout, /Page Gates \(14\/14\):/);
+    assert.match(gatesPassHuman.stdout, /✓ Page load/);
+    assert.match(gatesPassHuman.stdout, /✓ WCAG AA contrast/);
     assert.match(gatesPassHuman.stdout, /Next:.*npx getbrandon audit /);
+    assert.match(gatesPassHuman.stdout, /ANTHROPIC_API_KEY.*OPENAI_API_KEY.*GEMINI_API_KEY.*OPENROUTER_API_KEY/);
     assert.equal(gatesPassHuman.stdout.includes('brandon_audit'), false);
     assert.equal(gatesPassHuman.stderr, '', 'non-TTY stderr must stay silent');
 
@@ -97,12 +104,25 @@ test('CLI exit codes & JSON contract for init-rules, gates, and audit --dry-run'
     assert.equal(auditFailJson.verdict, 'FIX');
     assert.ok(auditFailJson.blockers.length >= 1 && auditFailJson.blockers.length <= 3);
 
-    // 6. audit without OPENROUTER_API_KEY and without --dry-run => exit 2
+    // 6. audit without any API key and without --dry-run => exit 2
     const auditNoKey = await runBin(['audit', fixture.passUrl], {
-      env: { ...process.env, OPENROUTER_API_KEY: '' },
+      env: {
+        ...process.env,
+        OPENROUTER_API_KEY: '',
+        ANTHROPIC_API_KEY: '',
+        OPENAI_API_KEY: '',
+        GEMINI_API_KEY: '',
+        GOOGLE_API_KEY: '',
+      },
     });
     assert.equal(auditNoKey.code, 2);
+    assert.match(auditNoKey.stderr, /ANTHROPIC_API_KEY/);
     assert.match(auditNoKey.stderr, /OPENROUTER_API_KEY/);
+
+    // 7. audit with unknown --provider => exit 2
+    const auditBadProvider = await runBin(['audit', fixture.passUrl, '--provider=bogus']);
+    assert.equal(auditBadProvider.code, 2);
+    assert.match(auditBadProvider.stderr, /Unknown provider/);
   } finally {
     await fixture.close();
     fs.rmSync(workDir, { recursive: true, force: true });
@@ -154,10 +174,15 @@ test('CLI install wires MCP safely across providers and init aliases init-rules'
 
     const claudeCfg = JSON.parse(fs.readFileSync(path.join(workDir, '.mcp.json'), 'utf8'));
     assert.deepEqual(claudeCfg.mcpServers.brandon.args, ['-y', 'getbrandon']);
+    assert.equal(claudeCfg.mcpServers.brandon.env.ANTHROPIC_API_KEY, '${ANTHROPIC_API_KEY:-}');
+    assert.equal(claudeCfg.mcpServers.brandon.env.OPENAI_API_KEY, '${OPENAI_API_KEY:-}');
+    assert.equal(claudeCfg.mcpServers.brandon.env.GEMINI_API_KEY, '${GEMINI_API_KEY:-}');
+    assert.equal(claudeCfg.mcpServers.brandon.env.OPENROUTER_API_KEY, '${OPENROUTER_API_KEY:-}');
 
     const cursorCfg = JSON.parse(fs.readFileSync(path.join(workDir, '.cursor', 'mcp.json'), 'utf8'));
     assert.ok(cursorCfg.mcpServers.existing, 'existing Cursor MCP server must be preserved');
     assert.deepEqual(cursorCfg.mcpServers.brandon.args, ['-y', 'getbrandon']);
+    assert.equal(cursorCfg.mcpServers.brandon.env.OPENAI_API_KEY, '${env:OPENAI_API_KEY}');
 
     // 3. Re-running is idempotent unless --force is passed
     const second = await runBin(['install', `--dir=${workDir}`, '--providers=claude,codex', '--json']);

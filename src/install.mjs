@@ -16,7 +16,10 @@ const PROVIDER_CONFIGS = {
       command: 'npx',
       args: ['-y', pkg],
       env: {
-        OPENROUTER_API_KEY: '${OPENROUTER_API_KEY}',
+        ANTHROPIC_API_KEY: '${ANTHROPIC_API_KEY:-}',
+        OPENAI_API_KEY: '${OPENAI_API_KEY:-}',
+        GEMINI_API_KEY: '${GEMINI_API_KEY:-}',
+        OPENROUTER_API_KEY: '${OPENROUTER_API_KEY:-}',
       },
     }),
   },
@@ -30,6 +33,9 @@ const PROVIDER_CONFIGS = {
       command: 'npx',
       args: ['-y', pkg],
       env: {
+        ANTHROPIC_API_KEY: '${env:ANTHROPIC_API_KEY}',
+        OPENAI_API_KEY: '${env:OPENAI_API_KEY}',
+        GEMINI_API_KEY: '${env:GEMINI_API_KEY}',
         OPENROUTER_API_KEY: '${env:OPENROUTER_API_KEY}',
       },
     }),
@@ -45,6 +51,9 @@ const PROVIDER_CONFIGS = {
       command: 'npx',
       args: ['-y', pkg],
       env: {
+        ANTHROPIC_API_KEY: '${env:ANTHROPIC_API_KEY}',
+        OPENAI_API_KEY: '${env:OPENAI_API_KEY}',
+        GEMINI_API_KEY: '${env:GEMINI_API_KEY}',
         OPENROUTER_API_KEY: '${env:OPENROUTER_API_KEY}',
       },
     }),

@@ -89,6 +89,223 @@ export function mapAuditGates(auditReport) {
   return rawGates.map(mapGateToFailure);
 }
 
+function shortUrlPath(rawUrl) {
+  if (!rawUrl) return '';
+  try {
+    const u = new URL(rawUrl);
+    return `${u.pathname}${u.search}` || '/';
+  } catch {
+    return String(rawUrl);
+  }
+}
+
+/**
+ * Builds the complete deterministic Launch Gates checklist (14 page gates + up to 7 site gates)
+ * directly from the headless Chrome audit report so CLI and MCP callers can inspect every gate
+ * that ran — passed, failed, or conditionally skipped — alongside measured details.
+ */
+export function buildCheckedGates(
+  auditReport,
+  { legal = 'auto', region = 'eu', requireWebfonts = false } = {}
+) {
+  const failedList = mapAuditGates(auditReport);
+  const failedByKey = new Map();
+  for (const g of failedList) {
+    const key = `${g.scope}:${g.id}`;
+    if (!failedByKey.has(key)) failedByKey.set(key, g);
+  }
+
+  const widthsArr = Array.isArray(auditReport?.widths) ? auditReport.widths : [];
+  const okWidths = widthsArr.filter((r) => r && !r.error);
+  const widthLabels = widthsArr
+    .map((r) => r?.viewportWidth)
+    .filter((w) => Number.isFinite(w))
+    .map((w) => `${w}px`);
+  const widthSuffix = widthLabels.length ? widthLabels.join(', ') : 'measured widths';
+
+  const desktop =
+    okWidths.find((r) => r.viewportWidth === 1440) || okWidths.at(-1) || null;
+  const contrastChecked = Number(
+    auditReport?.dev?.accessibility?.contrastChecked ?? desktop?.contrastChecked ?? 0
+  );
+  const loadedFonts = Array.isArray(auditReport?.loadedFonts)
+    ? auditReport.loadedFonts
+    : Array.isArray(desktop?.loadedFonts)
+      ? desktop.loadedFonts
+      : [];
+  const usesReveal = okWidths.some((r) => r.usesRevealGate);
+
+  const checks = [];
+  const pushCheck = (scope, id, label, { passDetail, skippedDetail = null } = {}) => {
+    const failed = failedByKey.get(`${scope}:${id}`);
+    if (failed) {
+      checks.push({
+        id,
+        scope,
+        label,
+        status: 'fail',
+        detail: failed.defect,
+      });
+      return;
+    }
+    if (skippedDetail) {
+      checks.push({
+        id,
+        scope,
+        label,
+        status: 'skipped',
+        detail: skippedDetail,
+      });
+      return;
+    }
+    checks.push({
+      id,
+      scope,
+      label,
+      status: 'pass',
+      detail: passDetail || 'Passed',
+    });
+  };
+
+  // 14 deterministic Page Launch Gates (1:1 with evaluatePageGates in assets/audit.mjs)
+  pushCheck('page', 'load', 'Page load', {
+    passDetail: `Loaded cleanly (${widthSuffix})`,
+  });
+  pushCheck('page', 'blank', 'Visible content', {
+    passDetail: 'Readable text & media rendered',
+  });
+  pushCheck('page', 'exception', 'Runtime JS errors', {
+    passDetail: '0 uncaught exceptions',
+  });
+  pushCheck('page', 'hscroll', 'Horizontal overflow', {
+    passDetail: `0px overflow (${widthSuffix})`,
+  });
+  pushCheck('page', 'collision', 'Text collisions & clipping', {
+    passDetail: '0 overlapping or clipped elements',
+  });
+  pushCheck('page', 'contrast', 'WCAG AA contrast', {
+    passDetail:
+      contrastChecked > 0
+        ? `${contrastChecked} text element${contrastChecked === 1 ? '' : 's'} checked`
+        : 'Passed',
+  });
+  pushCheck('page', 'images', 'Broken images', {
+    passDetail: 'All images loaded',
+  });
+  pushCheck('page', 'alt', 'Image alt text', {
+    passDetail: 'All images have alt attributes',
+  });
+  pushCheck('page', 'wordjoin', 'Screen-reader word boundaries', {
+    passDetail: 'No joined heading words',
+  });
+  pushCheck('page', 'unfinished', 'Unfinished copy & links', {
+    passDetail: 'No Lorem ipsum, TODOs, placeholders, or href="#"',
+  });
+  pushCheck('page', 'reveal', 'Scroll reveals', {
+    passDetail: usesReveal
+      ? 'All [data-reveal] blocks visible after scroll'
+      : 'No hidden reveal blocks',
+  });
+  pushCheck('page', 'fonts', 'Webfonts', {
+    passDetail:
+      loadedFonts.length > 0
+        ? `Loaded: ${loadedFonts.slice(0, 3).join(', ')}${loadedFonts.length > 3 ? ` (+${loadedFonts.length - 3})` : ''}`
+        : requireWebfonts
+          ? 'Custom webfont verified'
+          : 'System fonts (no broken @font-face)',
+  });
+  pushCheck('page', 'reduced-motion', 'Reduced motion', {
+    passDetail: auditReport?.reducedMotion?.error
+      ? 'Skipped (reduced-motion capture errored)'
+      : 'Content visible under prefers-reduced-motion',
+    skippedDetail: auditReport?.reducedMotion?.error
+      ? 'Reduced-motion capture errored'
+      : null,
+  });
+  pushCheck('page', 'no-js', 'No-JS visibility', {
+    passDetail: 'Content visible without JavaScript',
+    skippedDetail: auditReport?.noJs?.error ? 'No-JS capture errored' : null,
+  });
+
+  // Up to 7 Site Launch Gates (only when --site ran and produced report.site)
+  const site = auditReport?.site;
+  if (site && typeof site === 'object') {
+    pushCheck('site', '404', 'HTTP 404 status', {
+      passDetail: 'Unknown route returned HTTP 404',
+    });
+    pushCheck('site', 'robots', 'robots.txt', {
+      passDetail: '/robots.txt returned HTTP 200',
+    });
+    pushCheck('site', 'sitemap', 'Sitemap', {
+      passDetail: site.sitemap?.url
+        ? `Found ${shortUrlPath(site.sitemap.url)}`
+        : 'Reachable XML sitemap',
+    });
+    pushCheck('site', 'og-image', 'Open Graph image', {
+      passDetail: site.ogImage?.url
+        ? `Reachable (${shortUrlPath(site.ogImage.url)})`
+        : 'Reachable og:image',
+    });
+    pushCheck('site', 'privacy', 'Privacy policy', {
+      passDetail: site.legal?.privacy?.href
+        ? `Reachable (${shortUrlPath(site.legal.privacy.href)})`
+        : 'Reachable privacy page',
+      skippedDetail: legal === 'none' ? 'Skipped (--legal=none)' : null,
+    });
+    const imprintReachable =
+      site.legal?.imprint &&
+      site.legal.imprint.status >= 200 &&
+      site.legal.imprint.status < 400;
+    pushCheck('site', 'imprint', 'Imprint / legal notice', {
+      passDetail: imprintReachable
+        ? `Reachable (${shortUrlPath(site.legal.imprint.href)})`
+        : 'Reachable imprint page',
+      skippedDetail:
+        !site.imprintRequired && !imprintReachable
+          ? 'Not required for non-DE locale (pass --legal=de to enforce)'
+          : null,
+    });
+    pushCheck('site', 'consent', 'Pre-consent trackers', {
+      passDetail: '0 third-party trackers before consent',
+      skippedDetail: region !== 'eu' ? `Skipped (--region=${region})` : null,
+    });
+  }
+
+  // Ensure any unexpected future gate failure is still represented
+  const knownKeys = new Set(checks.map((c) => `${c.scope}:${c.id}`));
+  for (const g of failedList) {
+    const key = `${g.scope}:${g.id}`;
+    if (!knownKeys.has(key)) {
+      checks.push({
+        id: g.id,
+        scope: g.scope,
+        label: g.id,
+        status: 'fail',
+        detail: g.defect,
+      });
+    }
+  }
+
+  let passed = 0;
+  let failed = 0;
+  let skipped = 0;
+  for (const c of checks) {
+    if (c.status === 'pass') passed++;
+    else if (c.status === 'fail') failed++;
+    else skipped++;
+  }
+
+  return {
+    gates_checked: checks,
+    gates_summary: {
+      passed,
+      failed,
+      skipped,
+      total: passed + failed,
+    },
+  };
+}
+
 const GATE_VISUAL_PATTERNS = {
   collision:
     /\b(overlap(?:s|ping)?\s+(?:text|label|value|copy|glyph)|text\s+(?:overlap|collision|collides)|collid(?:e|es|ing)|clipped\s+(?:text|label|line)|text\s+(?:overflow|overflows|spills)|overflows?\s+(?:its|the)\s+(?:card|container|box)|cut\s+off\s+(?:text|label)|crosses?\s+(?:the\s+)?(?:text|rule|border))\b/i,
@@ -354,9 +571,14 @@ export function buildAuditVerdict({
   evidence,
   dryRun = false,
   warnings = [],
+  gateOptions = {},
 }) {
   const numThreshold = Number.isFinite(Number(threshold)) ? Number(threshold) : DEFAULT_THRESHOLD;
   const gatesFailed = mapAuditGates(auditReport);
+  const { gates_checked: gatesChecked, gates_summary: gatesSummary } = buildCheckedGates(
+    auditReport,
+    gateOptions
+  );
   const brandViolations = Array.isArray(evaluation?.brand_violations)
     ? evaluation.brand_violations
     : [];
@@ -428,6 +650,8 @@ export function buildAuditVerdict({
     pillars: evaluation.pillars,
     dev_criteria: evaluation.dev_criteria,
     summary: evaluation.summary,
+    gates_checked: gatesChecked,
+    gates_summary: gatesSummary,
     gates_failed: gatesFailed,
     brand_violations: brandViolations,
     blockers,

@@ -5,9 +5,15 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { AUDIT_SCRIPT_PATH, DIRECTIONS_PATH, MAX_RULES_CHARS } from '../src/constants.mjs';
 import { inspectEvidenceDir, selectEvidenceImages, summarizeAuditForPrompt } from '../src/evidence.mjs';
-import { callOpenRouterVision, checkDeterministicBrandRules, estimateCostUsd } from '../src/openrouter.mjs';
+import { callOpenRouterVision, checkDeterministicBrandRules, estimateCostUsd, isUnexpandedEnvPlaceholder } from '../src/openrouter.mjs';
 import { formatPublicPath } from '../src/paths.mjs';
 import { buildBrandonCriticPrompts, parseCriticResponse } from '../src/prompts.mjs';
+import {
+  callVisionProvider,
+  detectAvailableProviders,
+  normalizeModelForProvider,
+  resolveAuditTargets,
+} from '../src/providers.mjs';
 import {
   BRANDON_RULES_TEMPLATE,
   discoverBrandRules,
@@ -19,6 +25,7 @@ import {
   aggregateEnsembleEvaluations,
   buildAuditVerdict,
   buildBlockers,
+  buildCheckedGates,
   mapAuditGates,
 } from '../src/verdict.mjs';
 
@@ -710,6 +717,245 @@ test('v1.4.0 capture_status and capture_issues propagate into prompt summary and
   assert.equal(verdict.capture_status, 'blocked');
   assert.equal(verdict.capture_issues.length, 1);
   assert.ok(verdict.warnings.some((w) => /blocked automated capture/i.test(w)));
+});
+
+test('v0.5.0 buildCheckedGates enumerates 14 page gates + 7 site gates with pass/fail/skipped states', () => {
+  const report = {
+    widths: [
+      { viewportWidth: 1440, contrastChecked: 24, loadedFonts: ['Geist', 'Geist Mono'], usesRevealGate: true },
+      { viewportWidth: 390, contrastChecked: 12, loadedFonts: ['Geist'], usesRevealGate: false },
+    ],
+    loadedFonts: ['Geist', 'Geist Mono'],
+    dev: { accessibility: { contrastChecked: 24 } },
+    gates: [
+      { id: 'contrast', scope: 'page', message: 'Low contrast 2.1:1 on muted label [1440px]' },
+    ],
+    site: {
+      notFound: { status: 404, redirectedTo: null },
+      robots: { status: 200, sitemapRefs: ['https://example.com/sitemap.xml'] },
+      sitemap: { ok: true, url: 'https://example.com/sitemap.xml' },
+      ogImage: { url: 'https://example.com/og.png', status: 200, isImage: true },
+      legal: {
+        privacy: { href: 'https://example.com/privacy', status: 200 },
+        imprint: null,
+      },
+      imprintRequired: false,
+      trackersBeforeInteraction: [],
+    },
+  };
+
+  const { gates_checked: checked, gates_summary: summary } = buildCheckedGates(report, {
+    legal: 'auto',
+    region: 'eu',
+  });
+  assert.equal(checked.filter((g) => g.scope === 'page').length, 14);
+  assert.equal(checked.filter((g) => g.scope === 'site').length, 7);
+  assert.equal(summary.passed, 19);
+  assert.equal(summary.failed, 1);
+  assert.equal(summary.skipped, 1);
+  assert.equal(summary.total, 20);
+
+  const byKey = Object.fromEntries(checked.map((g) => [`${g.scope}:${g.id}`, g]));
+  assert.equal(byKey['page:contrast'].status, 'fail');
+  assert.match(byKey['page:contrast'].detail, /2\.1:1/);
+  assert.equal(byKey['page:fonts'].detail, 'Loaded: Geist, Geist Mono');
+  assert.equal(byKey['site:imprint'].status, 'skipped');
+  assert.equal(byKey['site:sitemap'].detail, 'Found /sitemap.xml');
+  assert.equal(byKey['site:privacy'].detail, 'Reachable (/privacy)');
+});
+
+test('v0.5.0 multi-provider routing auto-detects keys, ignores ${...} templates, and supports direct multi-key ensemble', () => {
+  assert.equal(isUnexpandedEnvPlaceholder('${OPENROUTER_API_KEY}'), true);
+  assert.equal(isUnexpandedEnvPlaceholder('${env:ANTHROPIC_API_KEY}'), true);
+  assert.equal(isUnexpandedEnvPlaceholder('sk-ant-real-key'), false);
+
+  // Unexpanded .mcp.json placeholders must NEVER shadow a real direct key
+  const envWithTemplate = {
+    OPENROUTER_API_KEY: '${OPENROUTER_API_KEY}',
+    ANTHROPIC_API_KEY: 'sk-ant-test',
+  };
+  assert.deepEqual(detectAvailableProviders({ env: envWithTemplate }), ['anthropic']);
+  assert.deepEqual(resolveAuditTargets({ env: envWithTemplate }), [
+    { provider: 'anthropic', model: 'claude-sonnet-5-5' },
+  ]);
+
+  // Model ID normalization between OpenRouter dot notation and Anthropic hyphen notation
+  assert.equal(normalizeModelForProvider('anthropic/claude-sonnet-5.5', 'anthropic'), 'claude-sonnet-5-5');
+  assert.equal(normalizeModelForProvider('claude-sonnet-5-5', 'openrouter'), 'anthropic/claude-sonnet-5.5');
+  assert.equal(normalizeModelForProvider('openai/gpt-6.2-sol', 'openai'), 'gpt-6.2-sol');
+  assert.equal(normalizeModelForProvider('google/gemini-4-neon', 'gemini'), 'gemini-4-neon');
+
+  // Model auto-routing picks the right direct provider when multiple direct keys exist
+  const multiDirectEnv = {
+    ANTHROPIC_API_KEY: 'sk-ant-test',
+    OPENAI_API_KEY: 'sk-openai-test',
+    GOOGLE_API_KEY: 'AIza-test',
+  };
+  assert.deepEqual(resolveAuditTargets({ model: 'gpt-6.2-sol', env: multiDirectEnv }), [
+    { provider: 'openai', model: 'gpt-6.2-sol' },
+  ]);
+  assert.deepEqual(resolveAuditTargets({ model: 'gemini-4-neon', env: multiDirectEnv }), [
+    { provider: 'gemini', model: 'gemini-4-neon' },
+  ]);
+  // Direct multi-key --ensemble runs across all configured direct providers without OpenRouter
+  assert.deepEqual(resolveAuditTargets({ ensemble: true, env: multiDirectEnv }), [
+    { provider: 'anthropic', model: 'claude-sonnet-5-5' },
+    { provider: 'gemini', model: 'gemini-4-neon' },
+    { provider: 'openai', model: 'gpt-6.2-sol' },
+  ]);
+
+  // --ensemble with only a single direct key gives a clear actionable error
+  assert.throws(
+    () => resolveAuditTargets({ ensemble: true, env: { ANTHROPIC_API_KEY: 'sk-ant-test' } }),
+    /at least two direct provider keys/i
+  );
+
+  // Missing all keys names all 4 supported env vars
+  assert.throws(
+    () => resolveAuditTargets({ env: {} }),
+    /ANTHROPIC_API_KEY.*OPENAI_API_KEY.*GEMINI_API_KEY.*OPENROUTER_API_KEY/
+  );
+});
+
+test('v0.5.0 direct Anthropic, OpenAI, and Gemini vision clients send native payloads, parse output, and surface auth errors', async () => {
+  const sampleImage = [
+    { filename: 'w1440-top.jpg', dataUrl: 'data:image/jpeg;base64,AAAA' },
+  ];
+
+  // 1. Anthropic Messages API
+  let anthropicReq = null;
+  const anthropicRes = await callVisionProvider({
+    provider: 'anthropic',
+    model: 'claude-sonnet-5-5',
+    system: 'SYS',
+    userText: 'USER',
+    encodedImages: sampleImage,
+    env: { ANTHROPIC_API_KEY: 'sk-ant-mock' },
+    fetchImpl: async (url, init) => {
+      anthropicReq = { url, headers: init.headers, body: JSON.parse(init.body) };
+      return new Response(
+        JSON.stringify({
+          model: 'claude-sonnet-5-5',
+          content: [{ type: 'text', text: '{"overall_score": 7.1}' }],
+          usage: { input_tokens: 1200, output_tokens: 300 },
+        }),
+        { status: 200 }
+      );
+    },
+  });
+  assert.equal(anthropicReq.url, 'https://api.anthropic.com/v1/messages');
+  assert.equal(anthropicReq.headers['x-api-key'], 'sk-ant-mock');
+  assert.equal(anthropicReq.headers['anthropic-version'], '2023-06-01');
+  assert.equal(anthropicReq.body.messages[0].content[1].source.type, 'base64');
+  assert.equal(anthropicRes.provider, 'anthropic');
+  assert.equal(anthropicRes.rawText, '{"overall_score": 7.1}');
+  assert.ok(anthropicRes.usage.costUsd > 0);
+
+  // 2. OpenAI Chat Completions API (including max_completion_tokens -> max_tokens 400 fallback)
+  const openaiBodies = [];
+  const openaiRes = await callVisionProvider({
+    provider: 'openai',
+    model: 'gpt-6.2-sol',
+    system: 'SYS',
+    userText: 'USER',
+    encodedImages: sampleImage,
+    env: { OPENAI_API_KEY: 'sk-openai-mock' },
+    fetchImpl: async (_url, init) => {
+      const parsed = JSON.parse(init.body);
+      openaiBodies.push(parsed);
+      if (openaiBodies.length === 1) {
+        return new Response(
+          JSON.stringify({ error: { message: 'Unsupported parameter: max_completion_tokens' } }),
+          { status: 400 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          model: 'gpt-6.2-sol',
+          choices: [{ message: { content: '{"overall_score": 6.8}' } }],
+          usage: { prompt_tokens: 1500, completion_tokens: 400, total_tokens: 1900 },
+        }),
+        { status: 200 }
+      );
+    },
+  });
+  assert.equal(openaiBodies.length, 2);
+  assert.ok('max_completion_tokens' in openaiBodies[0]);
+  assert.ok('max_tokens' in openaiBodies[1]);
+  assert.equal(openaiRes.provider, 'openai');
+  assert.equal(openaiRes.rawText, '{"overall_score": 6.8}');
+  assert.ok(openaiRes.usage.costUsd > 0);
+
+  // 3. Google Gemini generateContent API (header key, skips thought parts, counts thoughtsTokenCount)
+  let geminiReq = null;
+  const geminiRes = await callVisionProvider({
+    provider: 'gemini',
+    model: 'gemini-4-neon',
+    system: 'SYS',
+    userText: 'USER',
+    encodedImages: sampleImage,
+    env: { GOOGLE_API_KEY: 'AIza-mock-key' },
+    fetchImpl: async (url, init) => {
+      geminiReq = { url, headers: init.headers, body: JSON.parse(init.body) };
+      return new Response(
+        JSON.stringify({
+          modelVersion: 'gemini-4-neon',
+          candidates: [
+            {
+              content: {
+                parts: [
+                  { thought: true, text: 'internal chain of thought' },
+                  { text: '{"overall_score": 7.4}' },
+                ],
+              },
+            },
+          ],
+          usageMetadata: {
+            promptTokenCount: 1400,
+            candidatesTokenCount: 250,
+            thoughtsTokenCount: 150,
+            totalTokenCount: 1800,
+          },
+        }),
+        { status: 200 }
+      );
+    },
+  });
+  assert.equal(geminiReq.url.includes('AIza-mock-key'), false, 'Gemini API key must never be in URL query');
+  assert.equal(geminiReq.headers['x-goog-api-key'], 'AIza-mock-key');
+  assert.equal(geminiReq.body.contents[0].parts[1].inlineData.mimeType, 'image/jpeg');
+  assert.equal(geminiRes.provider, 'gemini');
+  assert.equal(geminiRes.rawText, '{"overall_score": 7.4}');
+  assert.equal(geminiRes.usage.completionTokens, 400);
+  assert.ok(geminiRes.usage.costUsd > 0);
+
+  // 4. Clean 401 auth errors across direct providers
+  await assert.rejects(
+    () =>
+      callVisionProvider({
+        provider: 'anthropic',
+        model: 'claude-sonnet-5-5',
+        system: 'S',
+        userText: 'U',
+        encodedImages: sampleImage,
+        env: { ANTHROPIC_API_KEY: 'bad' },
+        fetchImpl: async () => new Response('{"error":{"message":"invalid x-api-key"}}', { status: 401 }),
+      }),
+    /Anthropic authentication failed \(HTTP 401\): invalid or revoked ANTHROPIC_API_KEY/
+  );
+  await assert.rejects(
+    () =>
+      callVisionProvider({
+        provider: 'gemini',
+        model: 'gemini-4-neon',
+        system: 'S',
+        userText: 'U',
+        encodedImages: sampleImage,
+        env: { GEMINI_API_KEY: 'bad' },
+        fetchImpl: async () => new Response('{"error":{"message":"API key not valid"}}', { status: 403 }),
+      }),
+    /Gemini authentication failed \(HTTP 403\): invalid or revoked GEMINI_API_KEY/
+  );
 });
 
 

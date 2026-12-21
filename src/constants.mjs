@@ -17,7 +17,23 @@ export const PACKAGE_VERSION = pkgJson.version || '1.0.0';
 
 export const SUPPORTED_MCP_PROTOCOLS = ['2025-03-26', '2024-11-05'];
 
-export const DEFAULT_MODEL = 'anthropic/claude-sonnet-5.5';
+export const SUPPORTED_LLM_PROVIDERS = ['openrouter', 'anthropic', 'openai', 'gemini'];
+
+export const PROVIDER_ENV_VARS = {
+  openrouter: ['OPENROUTER_API_KEY'],
+  anthropic: ['ANTHROPIC_API_KEY'],
+  openai: ['OPENAI_API_KEY'],
+  gemini: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
+};
+
+export const PROVIDER_DEFAULT_MODELS = {
+  openrouter: 'anthropic/claude-sonnet-5.5',
+  anthropic: 'claude-sonnet-5-5',
+  openai: 'gpt-6.2-sol',
+  gemini: 'gemini-4-neon',
+};
+
+export const DEFAULT_MODEL = PROVIDER_DEFAULT_MODELS.openrouter;
 export const ENSEMBLE_MODELS = [
   'anthropic/claude-sonnet-5.5',
   'google/gemini-4-neon',
@@ -42,11 +58,20 @@ export const AUTO_DISCOVER_RULE_PATHS = [
 ];
 
 /**
- * Fallback per-1M-token USD pricing used only when OpenRouter does not return
- * native usage.cost in the API response.
+ * Fallback per-1M-token USD pricing used when native usage.cost is not returned
+ * (direct Anthropic, OpenAI, Gemini calls or OpenRouter responses without usage.cost).
  */
 export const FALLBACK_PRICING_PER_M = {
   'anthropic/claude-sonnet-5.5': { input: 2.0, output: 10.0 },
+  'anthropic/claude-opus-5.5': { input: 4.0, output: 20.0 },
   'google/gemini-4-neon': { input: 3.0, output: 15.0 },
   'openai/gpt-6.2-sol': { input: 2.0, output: 10.0 },
+  'claude-sonnet-5-5': { input: 2.0, output: 10.0 },
+  'claude-opus-5-5': { input: 4.0, output: 20.0 },
+  'claude-haiku-5-5': { input: 0.1, output: 0.5 },
+  'gpt-6.2-sol': { input: 2.0, output: 10.0 },
+  'gpt-6.3-astra': { input: 8.0, output: 40.0 },
+  'gpt-6.1-terra': { input: 1.0, output: 5.0 },
+  'gemini-4-neon': { input: 3.0, output: 15.0 },
+  'gemini-4-carbon': { input: 3.0, output: 15.0 },
 };
