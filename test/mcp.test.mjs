@@ -90,6 +90,7 @@ test('MCP stdio end-to-end: initialize (2024-11-05 & 2025-03-26), tools/list, an
     stdio: ['pipe', 'pipe', 'pipe'],
     env: {
       ...process.env,
+      BRANDON_NO_CREDENTIALS: '1',
       TMPDIR: serverTmpDir,
       TEMP: serverTmpDir,
       TMP: serverTmpDir,

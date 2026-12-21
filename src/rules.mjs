@@ -3,6 +3,27 @@ import path from 'node:path';
 import { AUTO_DISCOVER_RULE_PATHS, MAX_RULES_CHARS } from './constants.mjs';
 import { formatPublicPath } from './paths.mjs';
 
+export const BRANDON_POLICY_TEMPLATE = `# Brandon Policy & Exceptions
+
+Layered on top of \`DESIGN.md\`. Keep visual tokens, typography, and colors in \`DESIGN.md\`; use this file for hard enforcement rules, viewport/page scopes, and approved art-direction exceptions.
+
+## Enforcement Levels
+- **MUST** / **NEVER**: critical blockers that fail \`brandon_audit\`.
+- **PREFER** / **AVOID**: major or minor visual recommendations.
+- **ALLOW:** / **EXCEPTION:** deliberate art-direction choices Brandon should not penalize.
+
+## Enforcement Rules
+- **MUST:** Keep every primary CTA locked to the accent token defined in \`DESIGN.md\`.
+- **MUST:** Eliminate horizontal overflow and text clipping at 1440px and 390px.
+- **NEVER:** Ship placeholder copy, broken images, or generic stock photography in hero slots.
+- **AVOID:** Unstyled SaaS card grids or competing accents outside the \`DESIGN.md\` palette.
+
+## Intentional Exceptions
+<!-- Sign off deliberate visual choices so Brandon treats them as authored craft. -->
+<!-- Example: **ALLOW:** Monochrome ASCII canvas backdrop behind the hero headline. -->
+<!-- Example: **EXCEPTION:** Dense technical table on /benchmark may use 12px tabular mono. -->
+`;
+
 export const BRANDON_RULES_TEMPLATE = `# Brandon Design & Brand Rules
 
 This file defines the brand and design-system contract enforced by \`brandon_audit\`.
@@ -332,9 +353,17 @@ export function truncateRulesSmart(raw, maxChars = MAX_RULES_CHARS) {
 
 /**
  * Scaffolds a starter `brandon.md` file in `dir`.
+ * When `mode` is `'auto'` (default) and `DESIGN.md` already exists in `dir`,
+ * scaffolds the compact policy & exceptions layer (`BRANDON_POLICY_TEMPLATE`)
+ * so visual tokens stay in `DESIGN.md` without duplication.
  * Refuses to overwrite an existing file unless `overwrite: true`.
  */
-export function initRules({ dir = process.cwd(), overwrite = false, cwd = process.cwd() } = {}) {
+export function initRules({
+  dir = process.cwd(),
+  overwrite = false,
+  cwd = process.cwd(),
+  mode = 'auto',
+} = {}) {
   const targetDir = path.resolve(String(dir || process.cwd()));
   fs.mkdirSync(targetDir, { recursive: true });
   const targetPath = path.join(targetDir, 'brandon.md');
@@ -349,14 +378,24 @@ export function initRules({ dir = process.cwd(), overwrite = false, cwd = proces
     throw err;
   }
 
-  fs.writeFileSync(targetPath, BRANDON_RULES_TEMPLATE, 'utf8');
+  const designMdPath = path.join(targetDir, 'DESIGN.md');
+  const hasDesignMd = fs.existsSync(designMdPath) && fs.statSync(designMdPath).isFile();
+  const usePolicy = mode === 'policy' || (mode === 'auto' && hasDesignMd);
+  const template = usePolicy ? BRANDON_POLICY_TEMPLATE : BRANDON_RULES_TEMPLATE;
+
+  fs.writeFileSync(targetPath, template, 'utf8');
   return {
     created: true,
     path: publicPath,
     overwritten: existed,
-    bytes: Buffer.byteLength(BRANDON_RULES_TEMPLATE, 'utf8'),
-    next_step:
-      'Replace the bracketed tokens in brandon.md with your brand palette, fonts, and component rules, then run brandon_audit.',
+    mode: usePolicy ? 'policy' : 'full',
+    template: usePolicy ? 'policy' : 'full',
+    design_md_detected: hasDesignMd,
+    paired_with: hasDesignMd ? formatPublicPath(designMdPath, { cwd }) : null,
+    bytes: Buffer.byteLength(template, 'utf8'),
+    next_step: usePolicy
+      ? 'DESIGN.md detected — brandon.md was created as a compact enforcement & exception layer on top of it. Edit MUST/NEVER/ALLOW rules, then run npx getbrandon audit <url>.'
+      : 'Replace the bracketed tokens in brandon.md with your brand palette, fonts, and component rules, then run brandon_audit.',
   };
 }
 
@@ -368,6 +407,9 @@ function readRulesFile(resolvedPath, source, displayLabel) {
       source: 'none',
       path: null,
       filename: null,
+      files: [],
+      paths: [],
+      layered: false,
       content: '',
       truncated: false,
       preservedSections: [],
@@ -380,6 +422,9 @@ function readRulesFile(resolvedPath, source, displayLabel) {
     source,
     path: resolvedPath,
     filename: displayLabel,
+    files: [displayLabel],
+    paths: [resolvedPath],
+    layered: false,
     content,
     truncated,
     preservedSections,
@@ -388,7 +433,12 @@ function readRulesFile(resolvedPath, source, displayLabel) {
 
 /**
  * Loads explicit `rulesPath` or auto-discovers `./brandon.md`, `./.brandon/rules.md`,
- * or `./DESIGN.md` relative to `cwd`.
+ * and `./DESIGN.md` relative to `cwd`.
+ *
+ * Layering behavior: when BOTH a policy file (`brandon.md` or `.brandon/rules.md`)
+ * AND `DESIGN.md` exist in `cwd`, Brandon loads both together — design system tokens
+ * from `DESIGN.md` plus enforcement rules and intentional exceptions from the policy
+ * file — while keeping `filename` and `path` pointing to the primary policy file.
  */
 export function discoverBrandRules({ rulesPath = null, cwd = process.cwd() } = {}) {
   const baseDir = path.resolve(String(cwd || process.cwd()));
@@ -402,12 +452,49 @@ export function discoverBrandRules({ rulesPath = null, cwd = process.cwd() } = {
     return readRulesFile(resolved, 'explicit', path.basename(resolved));
   }
 
+  // Locate primary policy file (brandon.md > .brandon/rules.md) and optional DESIGN.md
+  let policy = null;
+  let design = null;
+
   for (const rel of AUTO_DISCOVER_RULE_PATHS) {
     const candidate = path.resolve(baseDir, rel);
-    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-      const loaded = readRulesFile(candidate, 'auto_discovered', rel);
-      if (loaded.active) return loaded;
+    if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) continue;
+    const raw = fs.readFileSync(candidate, 'utf8').trim();
+    if (!raw) continue;
+
+    if (rel === 'DESIGN.md') {
+      if (!design) design = { rel, resolved: candidate, raw };
+    } else if (!policy) {
+      policy = { rel, resolved: candidate, raw };
     }
+  }
+
+  if (policy && design) {
+    const combinedRaw = [
+      `<!-- Enforcement Policy & Exceptions: ${policy.rel} -->`,
+      policy.raw,
+      '',
+      `<!-- Design System Tokens & Visual Language: ${design.rel} -->`,
+      design.raw,
+    ].join('\n');
+    const { content, truncated, preservedSections } = truncateRulesSmart(combinedRaw, MAX_RULES_CHARS);
+    return {
+      active: true,
+      source: 'auto_discovered',
+      path: policy.resolved,
+      filename: policy.rel,
+      files: [design.rel, policy.rel],
+      paths: [design.resolved, policy.resolved],
+      layered: true,
+      content,
+      truncated,
+      preservedSections,
+    };
+  }
+
+  const single = policy || design;
+  if (single) {
+    return readRulesFile(single.resolved, 'auto_discovered', single.rel);
   }
 
   return {
@@ -415,6 +502,9 @@ export function discoverBrandRules({ rulesPath = null, cwd = process.cwd() } = {
     source: 'none',
     path: null,
     filename: null,
+    files: [],
+    paths: [],
+    layered: false,
     content: '',
     truncated: false,
     preservedSections: [],

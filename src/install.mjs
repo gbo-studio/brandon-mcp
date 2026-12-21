@@ -2,10 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { AUTO_DISCOVER_RULE_PATHS, PACKAGE_NAME } from './constants.mjs';
 import { runInitRules } from './tools.mjs';
+import {
+  scanRepoDesignTokens,
+  generateScannedDesignMd,
+  formatScanSummary,
+} from './scanner.mjs';
 
 export const SUPPORTED_PROVIDERS = ['claude', 'cursor', 'copilot', 'codex'];
 
-const PROVIDER_CONFIGS = {
+export const PROVIDER_CONFIGS = {
   claude: {
     id: 'claude',
     label: 'Claude Code (.mcp.json)',
@@ -131,6 +136,22 @@ function detectExistingRules(targetDir) {
     }
   }
   return null;
+}
+
+export function detectDesignLayers(targetDir) {
+  const designFile = exists(path.join(targetDir, 'DESIGN.md')) ? 'DESIGN.md' : null;
+  let policyFile = null;
+  for (const rel of ['brandon.md', path.join('.brandon', 'rules.md')]) {
+    if (exists(path.join(targetDir, rel))) {
+      policyFile = rel.split(path.sep).join('/');
+      break;
+    }
+  }
+  return {
+    design_detected: designFile,
+    policy_detected: policyFile,
+    rules_detected: detectExistingRules(targetDir),
+  };
 }
 
 function upsertJsonProvider(targetDir, spec, pkgName, { force, dryRun }) {
@@ -272,6 +293,8 @@ export async function runInstall({
   dir = process.cwd(),
   providers: rawProviders,
   with_rules = false,
+  scan_design = false,
+  rules_mode = 'auto',
   force = false,
   dry_run = false,
   package_name = PACKAGE_NAME,
@@ -289,20 +312,69 @@ export async function runInstall({
     }
   }
 
-  let rulesDetected = detectExistingRules(targetDir);
+  const scan = scanRepoDesignTokens(targetDir);
+  const scanSummary = {
+    stack: scan.stack,
+    fonts: scan.fonts,
+    colors_count: scan.colors.length,
+    fallback_hexes_count: scan.fallbackHexes.length,
+    radii_count: scan.radii.length,
+    files_scanned: scan.filesScanned,
+    detected_count: scan.detectedCount,
+    summary_line: formatScanSummary(scan),
+  };
+
+  let { design_detected: designDetected, policy_detected: policyDetected, rules_detected: rulesDetected } =
+    detectDesignLayers(targetDir);
+  let designAction = null;
   let rulesAction = null;
 
-  if (with_rules) {
-    if (!rulesDetected || force) {
+  if (scan_design) {
+    if (!designDetected || force) {
+      const content = generateScannedDesignMd(scan);
       if (dry_run) {
-        rulesAction = { path: 'brandon.md', status: rulesDetected ? 'would_overwrite' : 'would_create' };
+        designAction = {
+          path: 'DESIGN.md',
+          status: designDetected ? 'would_overwrite' : 'would_create',
+          bytes: Buffer.byteLength(content, 'utf8'),
+        };
       } else {
-        const res = await runInitRules({ dir: targetDir, overwrite: Boolean(force) });
-        rulesAction = { path: res.path, status: 'created', bytes: res.bytes };
+        fs.writeFileSync(path.join(targetDir, 'DESIGN.md'), content, 'utf8');
+        designAction = {
+          path: 'DESIGN.md',
+          status: 'created',
+          bytes: Buffer.byteLength(content, 'utf8'),
+        };
+        designDetected = 'DESIGN.md';
+        if (!rulesDetected) rulesDetected = 'DESIGN.md';
+      }
+    } else {
+      designAction = { path: designDetected, status: 'unchanged' };
+    }
+  }
+
+  if (with_rules) {
+    const hasDesignNow = Boolean(designDetected) || designAction?.status === 'would_create';
+    const effectiveMode = rules_mode === 'auto' ? (hasDesignNow ? 'policy' : 'full') : rules_mode;
+    if (!policyDetected || force) {
+      if (dry_run) {
+        rulesAction = {
+          path: 'brandon.md',
+          mode: effectiveMode,
+          status: policyDetected ? 'would_overwrite' : 'would_create',
+        };
+      } else {
+        const res = await runInitRules({
+          dir: targetDir,
+          overwrite: Boolean(force),
+          mode: effectiveMode,
+        });
+        rulesAction = { path: res.path, mode: res.mode, status: 'created', bytes: res.bytes };
+        policyDetected = res.path;
         rulesDetected = res.path;
       }
     } else {
-      rulesAction = { path: rulesDetected, status: 'unchanged' };
+      rulesAction = { path: policyDetected, status: 'unchanged' };
     }
   }
 
@@ -313,6 +385,10 @@ export async function runInstall({
     providers,
     results,
     rules_detected: rulesDetected,
+    design_detected: designDetected,
+    policy_detected: policyDetected,
+    design_action: designAction,
     rules_action: rulesAction,
+    scan_summary: scanSummary,
   };
 }

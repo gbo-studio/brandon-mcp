@@ -253,6 +253,7 @@ export async function runInitRules(args = {}) {
   return initRules({
     dir: args.dir || process.cwd(),
     overwrite: Boolean(args.overwrite),
+    mode: args.mode || 'auto',
   });
 }
 
@@ -378,6 +379,7 @@ export async function runAudit(
     ensemble,
     dryRun,
     env,
+    cwd,
   });
 
   const keepEvidencePath =
@@ -487,6 +489,7 @@ export async function runAudit(
                 reasoningEffort,
                 fallbackPricing: FALLBACK_PRICING_PER_M,
                 env,
+                cwd,
                 fetchImpl,
               });
         let res = await callModel();

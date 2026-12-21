@@ -20,6 +20,7 @@ import {
   PROVIDER_ENV_VARS,
   SUPPORTED_LLM_PROVIDERS,
 } from './constants.mjs';
+import { resolveProviderCredential } from './credentials.mjs';
 import {
   buildMultimodalMessages,
   callOpenRouterVision,
@@ -89,17 +90,16 @@ export function normalizeProviderName(raw) {
   return normalized;
 }
 
-export function resolveProviderApiKey(provider, { env = process.env } = {}) {
-  const vars = PROVIDER_ENV_VARS[provider] || [];
-  for (const name of vars) {
-    const val = readEnvKey(env, name);
-    if (val) return { apiKey: val, envVar: name };
-  }
-  return null;
+export function resolveProviderApiKey(provider, { env = process.env, cwd = null } = {}) {
+  const resolved = resolveProviderCredential(provider, { env, cwd });
+  if (!resolved.key) return null;
+  return { apiKey: resolved.key, envVar: resolved.envVar, source: resolved.source };
 }
 
-export function detectAvailableProviders({ env = process.env } = {}) {
-  return SUPPORTED_LLM_PROVIDERS.filter((provider) => Boolean(resolveProviderApiKey(provider, { env })));
+export function detectAvailableProviders({ env = process.env, cwd = null } = {}) {
+  return SUPPORTED_LLM_PROVIDERS.filter((provider) =>
+    Boolean(resolveProviderApiKey(provider, { env, cwd }))
+  );
 }
 
 export function inferProviderFromModel(modelId) {
@@ -146,10 +146,11 @@ export function normalizeModelForProvider(modelId, provider) {
 export function formatMissingApiKeyError(provider = null) {
   if (provider) {
     const vars = (PROVIDER_ENV_VARS[provider] || []).join(' or ');
-    return `${vars} is not set for provider "${provider}". Export ${vars}, switch --provider, run brandon_gates (zero-key), or pass --dry-run.`;
+    return `${vars} is not configured for provider "${provider}". Run "npx getbrandon auth" (stored locally with 0600 permissions, never in shell history), add ${vars} to .env.local, switch --provider, run brandon_gates (zero-key), or pass --dry-run.`;
   }
   return (
-    'No vision API key found. Export one of ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY (or GOOGLE_API_KEY), or OPENROUTER_API_KEY — ' +
+    'No vision API key found. Run "npx getbrandon auth" to save a key securely (chmod 600, zero shell history) ' +
+    'or add one of ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY (or GOOGLE_API_KEY), or OPENROUTER_API_KEY to .env.local — ' +
     'or run brandon_gates (zero-key) or pass dry_run: true (--dry-run).'
   );
 }
@@ -165,6 +166,7 @@ export function resolveAuditTargets({
   ensemble = false,
   dryRun = false,
   env = process.env,
+  cwd = null,
 } = {}) {
   const explicitProvider = normalizeProviderName(provider || env?.BRANDON_PROVIDER || null);
   const requestedModel =
@@ -172,7 +174,7 @@ export function resolveAuditTargets({
     (typeof env?.BRANDON_MODEL === 'string' && env.BRANDON_MODEL.trim() ? env.BRANDON_MODEL.trim() : null);
 
   if (explicitProvider) {
-    if (!dryRun && !resolveProviderApiKey(explicitProvider, { env })) {
+    if (!dryRun && !resolveProviderApiKey(explicitProvider, { env, cwd })) {
       throw new Error(formatMissingApiKeyError(explicitProvider));
     }
     if (ensemble) {
@@ -191,7 +193,7 @@ export function resolveAuditTargets({
     return [{ provider: explicitProvider, model: targetModel }];
   }
 
-  const available = detectAvailableProviders({ env });
+  const available = detectAvailableProviders({ env, cwd });
 
   // Dry-run mode preserves zero-key execution with canonical model labels
   if (dryRun) {
@@ -301,9 +303,10 @@ export async function callAnthropicVision({
   maxRetries = 3,
   fallbackPricing = FALLBACK_PRICING_PER_M,
   env = process.env,
+  cwd = null,
   fetchImpl = globalThis.fetch,
 }) {
-  const resolved = resolveProviderApiKey('anthropic', { env });
+  const resolved = resolveProviderApiKey('anthropic', { env, cwd });
   if (!resolved) throw new Error(formatMissingApiKeyError('anthropic'));
   if (typeof fetchImpl !== 'function') {
     throw new Error('Global fetch() is unavailable in this Node runtime (Node >= 18 required).');
@@ -460,9 +463,10 @@ export async function callOpenAiVision({
   maxRetries = 3,
   fallbackPricing = FALLBACK_PRICING_PER_M,
   env = process.env,
+  cwd = null,
   fetchImpl = globalThis.fetch,
 }) {
-  const resolved = resolveProviderApiKey('openai', { env });
+  const resolved = resolveProviderApiKey('openai', { env, cwd });
   if (!resolved) throw new Error(formatMissingApiKeyError('openai'));
   if (typeof fetchImpl !== 'function') {
     throw new Error('Global fetch() is unavailable in this Node runtime (Node >= 18 required).');
@@ -653,9 +657,10 @@ export async function callGeminiVision({
   maxRetries = 3,
   fallbackPricing = FALLBACK_PRICING_PER_M,
   env = process.env,
+  cwd = null,
   fetchImpl = globalThis.fetch,
 }) {
-  const resolved = resolveProviderApiKey('gemini', { env });
+  const resolved = resolveProviderApiKey('gemini', { env, cwd });
   if (!resolved) throw new Error(formatMissingApiKeyError('gemini'));
   if (typeof fetchImpl !== 'function') {
     throw new Error('Global fetch() is unavailable in this Node runtime (Node >= 18 required).');
@@ -798,6 +803,7 @@ export async function callVisionProvider({
   maxRetries = 3,
   fallbackPricing = FALLBACK_PRICING_PER_M,
   env = process.env,
+  cwd = null,
   fetchImpl = globalThis.fetch,
 }) {
   if (provider === 'openrouter') {
@@ -813,6 +819,7 @@ export async function callVisionProvider({
       maxRetries,
       fallbackPricing,
       env,
+      cwd,
       fetchImpl,
     });
     return { provider: 'openrouter', ...res };
@@ -829,6 +836,7 @@ export async function callVisionProvider({
       maxRetries,
       fallbackPricing,
       env,
+      cwd,
       fetchImpl,
     });
   }
@@ -845,6 +853,7 @@ export async function callVisionProvider({
       maxRetries,
       fallbackPricing,
       env,
+      cwd,
       fetchImpl,
     });
   }
@@ -860,6 +869,7 @@ export async function callVisionProvider({
       maxRetries,
       fallbackPricing,
       env,
+      cwd,
       fetchImpl,
     });
   }

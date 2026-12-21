@@ -661,6 +661,12 @@ export function buildAuditVerdict({
       active: Boolean(brandRules?.active),
       source: brandRules?.source || 'none',
       path: brandRules?.path ? formatPublicPath(brandRules.path, { cwd }) : null,
+      files: Array.isArray(brandRules?.paths) && brandRules.paths.length > 0
+        ? brandRules.paths.map((p) => formatPublicPath(p, { cwd }))
+        : brandRules?.path
+          ? [formatPublicPath(brandRules.path, { cwd })]
+          : [],
+      layered: Boolean(brandRules?.layered),
     },
     evidence: sanitizedEvidence,
     loop_guidance: loopGuidance,

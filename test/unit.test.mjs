@@ -4,6 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { AUDIT_SCRIPT_PATH, DIRECTIONS_PATH, MAX_RULES_CHARS } from '../src/constants.mjs';
+import {
+  clearProviderKeys,
+  getAuthStatus,
+  maskApiKey,
+  resolveProviderCredential,
+  saveProviderKey,
+} from '../src/credentials.mjs';
 import { inspectEvidenceDir, selectEvidenceImages, summarizeAuditForPrompt } from '../src/evidence.mjs';
 import { callOpenRouterVision, checkDeterministicBrandRules, estimateCostUsd, isUnexpandedEnvPlaceholder } from '../src/openrouter.mjs';
 import { formatPublicPath } from '../src/paths.mjs';
@@ -15,12 +22,14 @@ import {
   resolveAuditTargets,
 } from '../src/providers.mjs';
 import {
+  BRANDON_POLICY_TEMPLATE,
   BRANDON_RULES_TEMPLATE,
   discoverBrandRules,
   initRules,
   truncateRulesSmart,
 } from '../src/rules.mjs';
 import { formatNavigationError } from '../src/runner.mjs';
+import { formatScanSummary, generateScannedDesignMd, scanRepoDesignTokens } from '../src/scanner.mjs';
 import {
   aggregateEnsembleEvaluations,
   buildAuditVerdict,
@@ -957,5 +966,143 @@ test('v0.4.2 direct Anthropic, OpenAI, and Gemini vision clients send native pay
     /Gemini authentication failed \(HTTP 403\): invalid or revoked GEMINI_API_KEY/
   );
 });
+
+test('v0.4.3 credentials: chmod 600 persistence, .env.local > .env > credentials.json precedence, masking, and BRANDON_NO_CREDENTIALS', () => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'brandon-creds-unit-'));
+  const credPath = path.join(workDir, 'config', 'credentials.json');
+  try {
+    // Save key to isolated credentials.json
+    const saved = saveProviderKey('openrouter', 'sk-or-v1-supersecret9999', {
+      env: { BRANDON_CREDENTIALS_PATH: credPath },
+    });
+    assert.equal(saved.provider, 'openrouter');
+    assert.equal(saved.masked, maskApiKey('sk-or-v1-supersecret9999'));
+    assert.equal(saved.masked.includes('supersecret'), false, 'masked key must never contain secret middle');
+    if (process.platform !== 'win32') {
+      const mode = fs.statSync(credPath).mode & 0o777;
+      assert.equal(mode, 0o600, 'credentials.json must have 0o600 owner-only permissions');
+    }
+
+    // 1. Lowest priority: credentials.json
+    const fromStore = resolveProviderCredential('openrouter', {
+      env: { BRANDON_CREDENTIALS_PATH: credPath },
+      cwd: workDir,
+    });
+    assert.equal(fromStore.key, 'sk-or-v1-supersecret9999');
+    assert.equal(fromStore.source, 'credentials');
+
+    // 2. .env overrides credentials.json
+    fs.writeFileSync(path.join(workDir, '.env'), 'OPENROUTER_API_KEY="sk-or-from-dotenv-1111"\n', 'utf8');
+    const fromEnvFile = resolveProviderCredential('openrouter', {
+      env: { BRANDON_CREDENTIALS_PATH: credPath },
+      cwd: workDir,
+    });
+    assert.equal(fromEnvFile.key, 'sk-or-from-dotenv-1111');
+    assert.equal(fromEnvFile.source, '.env');
+
+    // 3. .env.local overrides .env
+    fs.writeFileSync(path.join(workDir, '.env.local'), 'OPENROUTER_API_KEY=sk-or-from-local-2222 # comment\n', 'utf8');
+    const fromLocalFile = resolveProviderCredential('openrouter', {
+      env: { BRANDON_CREDENTIALS_PATH: credPath },
+      cwd: workDir,
+    });
+    assert.equal(fromLocalFile.key, 'sk-or-from-local-2222');
+    assert.equal(fromLocalFile.source, '.env.local');
+
+    // 4. process.env overrides .env.local
+    const fromEnv = resolveProviderCredential('openrouter', {
+      env: { BRANDON_CREDENTIALS_PATH: credPath, OPENROUTER_API_KEY: 'sk-or-from-env-3333' },
+      cwd: workDir,
+    });
+    assert.equal(fromEnv.key, 'sk-or-from-env-3333');
+    assert.equal(fromEnv.source, 'env');
+
+    // 5. BRANDON_NO_CREDENTIALS=1 disables .env and credentials.json fallback
+    const disabled = resolveProviderCredential('openrouter', {
+      env: { BRANDON_CREDENTIALS_PATH: credPath, BRANDON_NO_CREDENTIALS: '1' },
+      cwd: workDir,
+    });
+    assert.equal(disabled.key, '');
+    assert.equal(disabled.source, null);
+
+    // 6. getAuthStatus never leaks raw secrets or os.homedir()
+    const status = getAuthStatus({ env: { BRANDON_CREDENTIALS_PATH: credPath }, cwd: workDir });
+    const statusJson = JSON.stringify(status);
+    assert.equal(statusJson.includes('supersecret'), false);
+    assert.equal(statusJson.includes('from-local'), false);
+    assert.equal(statusJson.includes(os.homedir()), false);
+
+    // 7. clearProviderKeys removes file when last key is cleared
+    const cleared = clearProviderKeys('openrouter', { env: { BRANDON_CREDENTIALS_PATH: credPath } });
+    assert.deepEqual(cleared.cleared, ['openrouter']);
+    assert.equal(fs.existsSync(credPath), false);
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.4.3 scanner & layered DESIGN.md + brandon.md contract work cleanly with zero path leakage', () => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'brandon-scan-layer-'));
+  try {
+    // Synthetic Next.js + Tailwind + CSS tokens repo
+    fs.writeFileSync(
+      path.join(workDir, 'package.json'),
+      JSON.stringify({ dependencies: { next: '15.0.0', react: '19.0.0' }, devDependencies: { tailwindcss: '4.0.0' } }),
+      'utf8'
+    );
+    fs.mkdirSync(path.join(workDir, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(workDir, 'src', 'globals.css'),
+      `
+      @import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;700&display=swap');
+      :root {
+        --bg-surface: #0A0A0C;
+        --text-primary: #F5F5F7;
+        --accent-cobalt: #1F4FFF;
+        --radius-card: 12px;
+      }
+      body { font-family: "Space Grotesk", sans-serif; background: var(--bg-surface); }
+      `,
+      'utf8'
+    );
+
+    const scan = scanRepoDesignTokens(workDir);
+    assert.ok(scan.stack.includes('Next.js'));
+    assert.ok(scan.stack.includes('Tailwind CSS'));
+    assert.ok(scan.fonts.includes('Space Grotesk'));
+    assert.ok(scan.colors.some((c) => c.value.toUpperCase() === '#1F4FFF'));
+    assert.ok(scan.radii.some((r) => r.value === '12px'));
+    assert.ok(formatScanSummary(scan).includes('Next.js'));
+
+    const designMd = generateScannedDesignMd(scan);
+    assert.match(designMd, /DESIGN\.md/);
+    assert.match(designMd, /#1F4FFF/i);
+    assert.match(designMd, /Space Grotesk/);
+    assert.equal(designMd.includes(workDir), false, 'generated DESIGN.md must not leak temp/absolute paths');
+    assert.equal(designMd.includes(os.homedir()), false, 'generated DESIGN.md must not leak home directory');
+
+    // Write DESIGN.md, then run initRules({ mode: 'auto' }) -> must generate compact policy brandon.md
+    fs.writeFileSync(path.join(workDir, 'DESIGN.md'), designMd, 'utf8');
+    const policyInit = initRules({ dir: workDir, mode: 'auto' });
+    assert.equal(policyInit.created, true);
+    assert.equal(policyInit.mode, 'policy');
+    assert.equal(policyInit.design_md_detected, true);
+    const brandonContent = fs.readFileSync(path.join(workDir, 'brandon.md'), 'utf8');
+    assert.equal(brandonContent, BRANDON_POLICY_TEMPLATE);
+
+    // discoverBrandRules must layer DESIGN.md + brandon.md together automatically
+    const discovered = discoverBrandRules({ cwd: workDir });
+    assert.equal(discovered.active, true);
+    assert.equal(discovered.layered, true);
+    assert.deepEqual(discovered.files, ['DESIGN.md', 'brandon.md']);
+    assert.match(discovered.content, /Enforcement Policy & Exceptions: brandon\.md/);
+    assert.match(discovered.content, /Design System Tokens & Visual Language: DESIGN\.md/);
+    assert.match(discovered.content, /#1F4FFF/i);
+    assert.match(discovered.content, /## Intentional Exceptions/);
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
 
 

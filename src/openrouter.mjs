@@ -9,6 +9,7 @@
  */
 
 import { FALLBACK_PRICING_PER_M } from './constants.mjs';
+import { resolveProviderCredential } from './credentials.mjs';
 import { EFFECT_CHECKS_CATALOG, deriveJuryBand } from './prompts.mjs';
 
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
@@ -21,10 +22,9 @@ export function isUnexpandedEnvPlaceholder(value) {
   return /^\$\{[^}]+\}$/.test(String(value || '').trim());
 }
 
-export function resolveOpenRouterApiKey({ env = process.env } = {}) {
-  const raw = typeof env?.OPENROUTER_API_KEY === 'string' ? env.OPENROUTER_API_KEY.trim() : '';
-  if (!raw || isUnexpandedEnvPlaceholder(raw)) return null;
-  return raw;
+export function resolveOpenRouterApiKey({ env = process.env, cwd = null } = {}) {
+  const resolved = resolveProviderCredential('openrouter', { env, cwd });
+  return resolved.key || null;
 }
 
 export function estimateCostUsd({
@@ -108,12 +108,13 @@ export async function callOpenRouterVision({
   maxRetries = 3,
   fallbackPricing = FALLBACK_PRICING_PER_M,
   env = process.env,
+  cwd = null,
   fetchImpl = globalThis.fetch,
 }) {
-  const apiKey = resolveOpenRouterApiKey({ env });
+  const apiKey = resolveOpenRouterApiKey({ env, cwd });
   if (!apiKey) {
     throw new Error(
-      'OPENROUTER_API_KEY is not set. Set OPENROUTER_API_KEY in your environment, run brandon_gates for zero-key checks, or pass dry_run: true (--dry-run).'
+      'OPENROUTER_API_KEY is not configured. Run "npx getbrandon auth" (stored locally with 0600 permissions), add OPENROUTER_API_KEY to .env.local, run brandon_gates for zero-key checks, or pass dry_run: true (--dry-run).'
     );
   }
 
@@ -440,7 +441,7 @@ export function simulateDryRunVision({
       effect_check_id: 10,
       evidence_screen: primaryScreen,
       defect: '[DRY-RUN] No critical defects detected; run without dry_run for live multimodal visual critique.',
-      fix: 'Set OPENROUTER_API_KEY and re-run brandon_audit without dry_run for full vision scoring.',
+      fix: 'Run "npx getbrandon auth" (or add a vision API key to .env.local) and re-run without --dry-run for real calibrated visual scoring.',
     });
   }
 
@@ -458,7 +459,7 @@ export function simulateDryRunVision({
     },
     overall_score: weighted,
     jury_band: deriveJuryBand(weighted),
-    summary: `[DRY-RUN] Simulated Brandon Critic evaluation via ${model} using real headless Chrome capture (no OpenRouter API call).`,
+    summary: `[DRY-RUN] Simulated score from headless Chrome telemetry (no vision API call was made — not a real visual critique).`,
     brand_violations: brandViolations,
     top_defects: topDefects,
   };

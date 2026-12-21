@@ -21,8 +21,11 @@ npx getbrandon install
 Run individual commands anytime from your terminal or CI:
 
 ```bash
-# Wire Brandon MCP into Claude Code, Cursor, GitHub Copilot, or Codex
+# Interactive setup wizard: wire MCP, scan/create DESIGN.md + brandon.md, optional secure API key
 npx getbrandon install
+
+# Save a BYOK vision API key securely (masked prompt -> chmod 600, never in shell history)
+npx getbrandon auth
 
 # Run deterministic Launch Gates on any live or local URL (free, no API key)
 npx getbrandon gates https://yoursite.com
@@ -30,7 +33,7 @@ npx getbrandon gates https://yoursite.com
 # Run full visual + brand-rules acceptance audit (BYOK: Anthropic, OpenAI, Gemini, or OpenRouter)
 npx getbrandon audit https://yoursite.com
 
-# Scaffold a starter brandon.md design contract
+# Scaffold brandon.md (auto-detects existing DESIGN.md and writes a compact policy layer)
 npx getbrandon init
 ```
 
@@ -75,20 +78,42 @@ In a blind 30-site, 5-model benchmark across 150 award-vs-AI pairs, the calibrat
 ### Automatic install (recommended)
 
 ```bash
-# Auto-detects Claude Code (.mcp.json), Cursor (.cursor/), Copilot (.vscode/ or .github/), and Codex (.codex/)
+# Interactive 3-step wizard in a TTY (or non-interactive auto-detect in CI / scripts)
 npx getbrandon install
+
+# Non-interactive flags: scan repo tokens into DESIGN.md and scaffold policy brandon.md
+npx getbrandon install --scan --with-rules --yes
 
 # Target specific tools explicitly
 npx getbrandon install --providers=claude,cursor,copilot,codex
-
-# Also scaffold a starter brandon.md if no brandon.md / DESIGN.md exists
-npx getbrandon install --with-rules
 
 # Preview without touching disk
 npx getbrandon install --dry-run
 ```
 
 `install` safely merges into existing JSON configs (preserving all other MCP servers), refuses to overwrite files with comments/invalid JSON, and never modifies an existing `brandon` entry unless `--force` is passed.
+
+### Secure BYOK API key setup (no shell history)
+
+Never paste API keys into `export KEY=...` commands in your shell history. Brandon resolves keys automatically in precedence order: `process.env` > `.env.local` > `.env` > `~/.config/getbrandon/credentials.json` (`0600` owner-only permissions).
+
+```bash
+# Interactive masked prompt -> saved locally with chmod 600
+npx getbrandon auth
+
+# Inspect configured providers & sources (keys always masked)
+npx getbrandon auth status
+
+# Remove saved local keys
+npx getbrandon auth clear
+```
+
+Or add any one key to your gitignored `.env.local`:
+
+```dotenv
+ANTHROPIC_API_KEY=sk-ant-...
+# or OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY
+```
 
 ### Manual configuration
 
@@ -203,8 +228,11 @@ Scaffolds a compact (`< 10k` chars), testable starter `brandon.md` contract in `
 ## CLI Reference
 
 ```bash
-# Install MCP configuration into your coding agent(s)
-npx getbrandon install [--providers=claude,cursor,copilot,codex,all] [--with-rules] [--force] [--dry-run] [--json]
+# Interactive wizard or non-interactive MCP + DESIGN.md + brandon.md installer
+npx getbrandon install [--providers=claude,cursor,copilot,codex,all] [--scan] [--with-rules] [--yes] [--force] [--dry-run] [--json]
+
+# Manage local BYOK vision API keys (masked prompt, chmod 600, zero shell history)
+npx getbrandon auth [status|clear] [--provider=anthropic|openai|gemini|openrouter] [--stdin] [--json]
 
 # Deterministic launch gates (free, no API key)
 npx getbrandon gates https://yoursite.com [--widths=1440,390] [--region=eu|none] [--site] [--require-webfonts] [--json]
@@ -212,11 +240,11 @@ npx getbrandon gates https://yoursite.com [--widths=1440,390] [--region=eu|none]
 # Full visual + brand-rules acceptance audit (BYOK: Anthropic, OpenAI, Gemini, or OpenRouter; or add --dry-run)
 npx getbrandon audit https://yoursite.com [--provider=auto|anthropic|openai|gemini|openrouter] [--model=...] [--rules=./brandon.md] [--threshold=6.46] [--max-blockers=5] [--ensemble] [--keep-evidence=./evidence] [--json]
 
-# Zero-cost local dry run (real headless Chrome + simulated vision critic)
+# Zero-cost local dry run (real headless Chrome + simulated score — no vision API call)
 npx getbrandon audit https://yoursite.com --dry-run --json
 
-# Scaffold starter brandon.md (alias: init-rules)
-npx getbrandon init [--dir=.] [--overwrite] [--json]
+# Scaffold brandon.md (auto-creates compact policy if DESIGN.md exists; alias: init-rules)
+npx getbrandon init [--dir=.] [--mode=auto|policy|full] [--overwrite] [--json]
 
 # Start MCP stdio server explicitly
 npx getbrandon serve
@@ -230,14 +258,14 @@ npx getbrandon serve
 | `1` | `FIX` / `FAIL` (failed launch gate, critical brand-rule violation, or score below threshold) |
 | `2` | Configuration, Chrome, network, or runtime error |
 
-## Team Brand Rules (`brandon.md` & `DESIGN.md`)
+## Team Brand Rules (`DESIGN.md` & `brandon.md`)
 
-Run `npx getbrandon init` to scaffold `brandon.md`, or keep an existing `DESIGN.md` extracted with Dembrandt, Google Stitch, Refero.design, or your design system.
+Brandon uses a clean two-layer design contract so you never duplicate your design system:
 
-Auto-discovery order:
-1. `./brandon.md`
-2. `./.brandon/rules.md`
-3. `./DESIGN.md`
+- **`DESIGN.md`** *(visual system)* — Your palette, typography, spacing, and visual identity. Keep your existing `DESIGN.md` (from Dembrandt, Google Stitch, Refero.design, Impeccable, or hand-written) or generate one automatically from your repo's CSS/Tailwind tokens with `npx getbrandon install --scan`.
+- **`brandon.md`** *(gate policy)* — Hard `MUST` / `NEVER` audit blockers, score threshold, and `## Intentional Exceptions` (`ALLOW:` / `EXCEPTION:`).
+
+When both `DESIGN.md` and `brandon.md` (or `.brandon/rules.md`) exist, Brandon loads **both layers together** (`DESIGN.md` for visual truth, `brandon.md` for gate policy). Running `npx getbrandon init` in a repo that already has `DESIGN.md` automatically scaffolds a compact policy-only `brandon.md`. If only one file exists, Brandon uses it standalone.
 
 Key capabilities:
 - **32,000-char smart budget:** Full `DESIGN.md` specs load untouched; longer specs prioritize `Essentials`, `Do's and Don'ts`, `Enforcement`, `Intentional Exceptions`, `Colors`, `Typography`, and `Writing` instead of truncating trailing rules.
@@ -320,9 +348,9 @@ Key milestones ahead (see the full [ROADMAP.md](https://github.com/gbo-studio/br
 - **Multi-route crawling (`--routes=/,/pricing,/docs`):** Aggregated verdicts across multiple key routes in one run.
 - **Hosted GitHub App (`v1.0` GA):** Zero-Chrome CI with automated PR filmstrip comments and design-system drift tracking over time.
 
-## Environment Variables
+## Credentials & Environment Variables
 
-Set **any one** BYOK key for vision scoring in `audit` (keys are never logged or written to disk; auto-detection order: OpenRouter -> Anthropic -> OpenAI -> Gemini, or override with `--provider=`):
+Save a BYOK key once via `npx getbrandon auth` (masked prompt, written to `~/.config/getbrandon/credentials.json` with `0600` owner-only permissions), put it in a gitignored `.env.local`, or pass it as an environment variable in CI. Resolution order: `process.env` > `.env.local` > `.env` > `~/.config/getbrandon/credentials.json`. Auto-detection order across providers: OpenRouter -> Anthropic -> OpenAI -> Gemini (override with `--provider=`). Keys are never logged or printed in full.
 
 - `ANTHROPIC_API_KEY`: Direct Anthropic API key (default model `claude-sonnet-5-5`)
 - `OPENAI_API_KEY`: Direct OpenAI API key (default model `gpt-6.2-sol`)
@@ -330,6 +358,8 @@ Set **any one** BYOK key for vision scoring in `audit` (keys are never logged or
 - `OPENROUTER_API_KEY`: OpenRouter API key (default model `anthropic/claude-sonnet-5.5`; also unlocks 3-model `--ensemble` with a single key)
 - `BRANDON_PROVIDER`: optional default provider override (`auto` | `openrouter` | `anthropic` | `openai` | `gemini`)
 - `BRANDON_MODEL`: optional default model ID override for the active provider
+- `BRANDON_CREDENTIALS_PATH`: optional custom path for local credentials JSON
+- `BRANDON_NO_CREDENTIALS`: set to `1` to disable `.env` and local credential-file fallback (strict env-only mode, useful in CI)
 - `CHROME_PATH`: optional explicit path to Chrome or Chromium binary
 
 ## Security & Privacy

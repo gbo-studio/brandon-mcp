@@ -11,9 +11,9 @@ import { formatTargetLabel, renderWaveFrame, startCliProgress } from '../src/pro
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BIN_PATH = path.resolve(__dirname, '../bin/brandon-mcp.mjs');
 
-function runBin(args, { env = process.env } = {}) {
+function runBin(args, { env = process.env, stdinText = undefined } = {}) {
   return new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       process.execPath,
       [BIN_PATH, ...args],
       { env, timeout: 90000, maxBuffer: 10 * 1024 * 1024 },
@@ -22,6 +22,10 @@ function runBin(args, { env = process.env } = {}) {
         resolve({ code, stdout, stderr });
       }
     );
+    if (stdinText !== undefined && child.stdin) {
+      child.stdin.write(stdinText);
+      child.stdin.end();
+    }
   });
 }
 
@@ -108,6 +112,7 @@ test('CLI exit codes & JSON contract for init-rules, gates, and audit --dry-run'
     const auditNoKey = await runBin(['audit', fixture.passUrl], {
       env: {
         ...process.env,
+        BRANDON_NO_CREDENTIALS: '1',
         OPENROUTER_API_KEY: '',
         ANTHROPIC_API_KEY: '',
         OPENAI_API_KEY: '',
@@ -267,3 +272,98 @@ test('CLI ASCII ocean-wave progress renders on TTY only and cleans up cleanly', 
   live.stop();
   assert.equal(ttyChunks.at(-1), '\r\x1b[2K');
 });
+
+test('v0.4.3 CLI auth, install --scan/--dry-run Cobalt UX, and honest dry-run/no-rules audit callouts', async () => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'brandon-cli-043-'));
+  const credPath = path.join(workDir, 'creds', 'credentials.json');
+  const fixture = await startFixtureServer();
+  const homeDir = os.homedir();
+
+  try {
+    // 1. `auth --provider=openrouter --stdin --json`, `auth status --json`, `auth clear --json`
+    const isolatedEnv = {
+      ...process.env,
+      BRANDON_CREDENTIALS_PATH: credPath,
+      OPENROUTER_API_KEY: '',
+      ANTHROPIC_API_KEY: '',
+      OPENAI_API_KEY: '',
+      GEMINI_API_KEY: '',
+      GOOGLE_API_KEY: '',
+    };
+    const saveRes = await runBin(['auth', '--provider=openrouter', '--stdin', '--json'], {
+      env: isolatedEnv,
+      stdinText: 'sk-or-v1-testsecret9876\n',
+    });
+    assert.equal(saveRes.code, 0, saveRes.stderr);
+    assert.equal(saveRes.stdout.includes('testsecret'), false, 'auth save must never echo raw key');
+    assert.equal(saveRes.stdout.includes(homeDir), false, 'auth save JSON must never leak home dir');
+    const saveJson = JSON.parse(saveRes.stdout);
+    assert.equal(saveJson.provider, 'openrouter');
+    assert.ok(saveJson.masked.endsWith('9876'));
+
+    const statusRes = await runBin(['auth', 'status', '--json'], { env: isolatedEnv });
+    assert.equal(statusRes.code, 0, statusRes.stderr);
+    assert.equal(statusRes.stdout.includes('testsecret'), false);
+    const statusJson = JSON.parse(statusRes.stdout);
+    const orRow = statusJson.providers.find((p) => p.provider === 'openrouter');
+    assert.equal(orRow.configured, true);
+    assert.equal(orRow.source, 'credentials');
+
+    const clearRes = await runBin(['auth', 'clear', '--json'], { env: isolatedEnv });
+    assert.equal(clearRes.code, 0, clearRes.stderr);
+    assert.deepEqual(JSON.parse(clearRes.stdout).cleared, ['openrouter']);
+
+    // 2. `install --dry-run` human output: zero `export *_API_KEY=`, mentions `npx getbrandon auth`, zero homeDir
+    const repoDir = path.join(workDir, 'sample-app');
+    fs.mkdirSync(path.join(repoDir, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoDir, 'package.json'),
+      JSON.stringify({ dependencies: { astro: '5.0.0' } }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(repoDir, 'src', 'styles.css'),
+      ':root { --brand: #1F4FFF; --ink: #0F172A; } body { font-family: "Inter", sans-serif; }\n',
+      'utf8'
+    );
+
+    const dryInstall = await runBin(['install', `--dir=${repoDir}`, '--providers=claude', '--dry-run'], {
+      env: { ...isolatedEnv, BRANDON_NO_CREDENTIALS: '1', NO_COLOR: '1' },
+    });
+    assert.equal(dryInstall.code, 0, dryInstall.stderr);
+    assert.match(dryInstall.stdout, /brandon · setup/);
+    assert.match(dryInstall.stdout, /DRY RUN/);
+    assert.match(dryInstall.stdout, /npx getbrandon auth/);
+    assert.equal(/export\s+[A-Z0-9_]+_API_KEY=/.test(dryInstall.stdout), false, 'install must never suggest export KEY= in shell history');
+    assert.equal(dryInstall.stdout.includes(homeDir), false, 'install output must not leak home dir');
+
+    // 3. `install --scan --with-rules` writes both scanned DESIGN.md and layered policy brandon.md
+    const scanInstall = await runBin(
+      ['install', `--dir=${repoDir}`, '--providers=claude', '--scan', '--with-rules', '--json'],
+      { env: { ...isolatedEnv, BRANDON_NO_CREDENTIALS: '1' } }
+    );
+    assert.equal(scanInstall.code, 0, scanInstall.stderr);
+    const scanJson = JSON.parse(scanInstall.stdout);
+    assert.equal(scanJson.design_action.status, 'created');
+    assert.equal(scanJson.rules_action.status, 'created');
+    assert.equal(scanJson.rules_action.mode, 'policy');
+    assert.equal(fs.existsSync(path.join(repoDir, 'DESIGN.md')), true);
+    assert.equal(fs.existsSync(path.join(repoDir, 'brandon.md')), true);
+    assert.match(fs.readFileSync(path.join(repoDir, 'DESIGN.md'), 'utf8'), /#1F4FFF/i);
+
+    // 4. `audit --dry-run` human output (without rules) shows DRY RUN · SIMULATED + honest callout + generic baseline label
+    const dryAuditHuman = await runBin(
+      ['audit', `${fixture.baseUrl}/pass`, '--widths=1440', '--dry-run'],
+      { env: { ...isolatedEnv, BRANDON_NO_CREDENTIALS: '1', NO_COLOR: '1' } }
+    );
+    assert.equal(dryAuditHuman.code, 0, dryAuditHuman.stderr);
+    assert.match(dryAuditHuman.stdout, /DRY RUN · SIMULATED/);
+    assert.match(dryAuditHuman.stdout, /Dry run · Simulated visual critique/i);
+    assert.match(dryAuditHuman.stdout, /none \(generic craft baseline\)/);
+    assert.match(dryAuditHuman.stdout.replace(/\n\s*│\s*/g, ' '), /npx getbrandon auth/);
+  } finally {
+    await fixture.close();
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+

@@ -2,6 +2,18 @@
 
 All notable changes to `getbrandon` are documented in this file.
 
+## [0.4.3] — 2026-12-21
+
+### Added
+- **Zero-history BYOK auth (`npx getbrandon auth`):** Save API keys (`anthropic`, `openai`, `gemini`, `openrouter`) via masked TTY prompt or `--stdin` to `~/.config/getbrandon/credentials.json` (`0600` permissions, never written to shell history), plus automatic `.env.local` / `.env` loading (`process.env` > `.env.local` > `.env` > `credentials.json`). Includes `npx getbrandon auth status` and `npx getbrandon auth clear`.
+- **Interactive setup wizard & repo design scanner (`npx getbrandon install`):** Running `npx getbrandon install` in an interactive terminal launches a 3-step setup wizard (coding agents -> design contract scan/layering -> optional secure API key). Added `--scan` to generate a repo-grounded `DESIGN.md` from detected framework, CSS variables, Tailwind theme tokens, and fonts (marking undetected tokens `Unknown`), plus `-y` / `--yes` for non-interactive runs.
+- **Two-layer `DESIGN.md` + `brandon.md` contract:** Brandon now automatically combines `DESIGN.md` (visual system & tokens) with `brandon.md` / `.brandon/rules.md` (hard `MUST`/`NEVER` gate policy and `ALLOW:` exceptions) when both exist. Running `npx getbrandon init` in a repo that already has `DESIGN.md` automatically generates a compact policy-only `brandon.md` instead of duplicating your design system.
+- **Unified Cobalt Terminal Design System:** Redesigned `gates`, `audit`, `install`, `auth`, `init`, and `--help` terminal output with Cobalt (`#1F4FFF`) brand accents, clean breathing whitespace, pillar score bars, and structured callouts — while keeping `--json`, piped, `NO_COLOR`, and CI outputs strictly clean.
+- **Honest dry-run & missing-rules callouts:** `npx getbrandon audit --dry-run` now clearly displays `DRY RUN · SIMULATED` with an explicit note that no vision API call was made, and live audits without a `brandon.md` / `DESIGN.md` display a concise `Running without design rules` callout explaining why scores can vary without project rules.
+
+### Security
+- Removed all `export *_API_KEY=...` copy-paste shell-history instructions across CLI outputs and docs in favor of `npx getbrandon auth` and `.env.local`.
+
 ## [0.4.2] — 2026-12-21
 
 ### Added
