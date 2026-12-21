@@ -4,6 +4,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-black.svg)](https://github.com/gbo-studio/brandon-mcp/blob/main/LICENSE)
 [![Node >= 22](https://img.shields.io/badge/node-%3E%3D22-black.svg)](https://nodejs.org)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-black.svg)](https://github.com/gbo-studio/brandon-mcp/blob/main/package.json)
+[![Glama MCP Server](https://glama.ai/mcp/servers/gbo-studio/brandon-mcp/badges/score.svg)](https://glama.ai/mcp/servers/gbo-studio/brandon-mcp)
 
 > **The design gate for coding agents.**
 > Open, free, BYOK MCP server and CLI PR gate (`Apache-2.0`, zero runtime dependencies, Node 22+). Built by [gbo-studio](https://getbrandon.io).
@@ -366,6 +367,13 @@ Save a BYOK key once via `npx getbrandon auth` (masked prompt, written to `~/.co
 ## Security & Privacy
 
 Zero telemetry, zero account required. Deterministic `gates` makes zero external network calls. See [SECURITY.md](https://github.com/gbo-studio/brandon-mcp/blob/main/SECURITY.md) for full details and vulnerability reporting.
+
+## MCP Directory & Inspector
+
+Brandon is published on the [Official MCP Registry](https://registry.modelcontextprotocol.io/v0.1/servers?search=gbo-studio) (`io.github.gbo-studio/brandon`) and listed on the [Glama MCP Server Directory](https://glama.ai/mcp/servers/gbo-studio/brandon-mcp):
+
+- Browse Brandon's MCP tools (`brandon_gates`, `brandon_audit`, `brandon_init_rules`) and check its maintainer/quality score on [Glama](https://glama.ai/mcp/servers/gbo-studio/brandon-mcp)
+- Inspect or test MCP tool schemas interactively via [Glama MCP Inspector](https://glama.ai/mcp/inspector)
 
 ## License
 
