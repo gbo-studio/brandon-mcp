@@ -2,6 +2,15 @@
 
 All notable changes to `getbrandon` are documented in this file.
 
+## [0.4.1] — 2026-12-21
+
+### Added
+- **Interactive CLI ASCII ocean-wave progress indicator:** `npx getbrandon gates` and `npx getbrandon audit` now render a live single-line Brandon ASCII wave (`·.:-~=+*#`) with stage & elapsed timer on `stderr` when attached to an interactive TTY, and stay completely silent in `--json`, piped, and CI runs.
+
+### Fixed
+- **CLI next-step hints:** Human-readable terminal outputs for `gates` and `audit` now print runnable `npx getbrandon ...` commands instead of internal MCP tool names (`brandon_audit` / `brandon_gates`), while preserving MCP/JSON contracts unchanged.
+- **Staged npm provenance publishing:** Release workflow now stages releases via `npm stage publish --provenance --access public` so new versions require passkey/2FA approval before going live.
+
 ## [0.4.0] — 2026-12-20 (Public Beta)
 
 First official public npm release of `getbrandon` (Public Beta), incorporating all pre-release calibration, Anti-Slop 2026, `DESIGN.md`, and scanner-precision milestones below.

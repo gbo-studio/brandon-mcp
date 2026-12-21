@@ -6,6 +6,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { FIXTURE_BRAND_RULES, startFixtureServer } from './fixtures.mjs';
+import { formatTargetLabel, renderWaveFrame, startCliProgress } from '../src/progress.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BIN_PATH = path.resolve(__dirname, '../bin/brandon-mcp.mjs');
@@ -49,6 +50,13 @@ test('CLI exit codes & JSON contract for init-rules, gates, and audit --dry-run'
     assert.equal(gatesPass.code, 0, gatesPass.stderr);
     const gatesPassJson = JSON.parse(gatesPass.stdout);
     assert.equal(gatesPassJson.verdict, 'PASS');
+
+    // 2b. human gates PASS output prints runnable CLI audit command instead of MCP tool name
+    const gatesPassHuman = await runBin(['gates', fixture.passUrl, '--widths=1440']);
+    assert.equal(gatesPassHuman.code, 0, gatesPassHuman.stderr);
+    assert.match(gatesPassHuman.stdout, /Next:.*npx getbrandon audit /);
+    assert.equal(gatesPassHuman.stdout.includes('brandon_audit'), false);
+    assert.equal(gatesPassHuman.stderr, '', 'non-TTY stderr must stay silent');
 
     // 3. gates FIX => exit 1
     const gatesFail = await runBin(['gates', fixture.brokenUrl, '--widths=1440,390', '--json']);
@@ -185,4 +193,52 @@ test('CLI install wires MCP safely across providers and init aliases init-rules'
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
   }
+});
+
+test('CLI ASCII ocean-wave progress renders on TTY only and cleans up cleanly', () => {
+  const f0 = renderWaveFrame(0);
+  const f4 = renderWaveFrame(4);
+  assert.equal(f0.length, 12);
+  assert.notEqual(f0, f4);
+  assert.equal(formatTargetLabel('https://getbrandon.io/'), 'getbrandon.io');
+  assert.equal(formatTargetLabel('http://localhost:3000/pricing'), 'localhost:3000/pricing');
+
+  // Non-TTY stream stays completely silent
+  const nonTtyChunks = [];
+  const silent = startCliProgress({
+    stream: { isTTY: false, write: (s) => nonTtyChunks.push(s) },
+    env: {},
+    initialLabel: 'launch gates',
+  });
+  assert.equal(silent.active, false);
+  silent.update('still quiet');
+  silent.stop();
+  assert.equal(nonTtyChunks.length, 0);
+
+  // CI=true stays completely silent even on a TTY
+  const ciChunks = [];
+  const ciProg = startCliProgress({
+    stream: { isTTY: true, columns: 100, write: (s) => ciChunks.push(s) },
+    env: { CI: 'true' },
+    initialLabel: 'launch gates',
+  });
+  assert.equal(ciProg.active, false);
+  ciProg.stop();
+  assert.equal(ciChunks.length, 0);
+
+  // Interactive TTY renders wave + brandon + stage and clears line on stop()
+  const ttyChunks = [];
+  const live = startCliProgress({
+    stream: { isTTY: true, columns: 100, write: (s) => ttyChunks.push(s) },
+    env: { NO_COLOR: '1' },
+    initialLabel: 'launch gates · getbrandon.io',
+    intervalMs: 10000,
+  });
+  assert.equal(live.active, true);
+  assert.match(ttyChunks[0], /brandon · launch gates · getbrandon\.io/);
+  assert.equal(ttyChunks[0].includes('\x1b[38;'), false, 'NO_COLOR must suppress color escapes');
+  live.update('vision critic · claude-sonnet-5.5');
+  assert.match(ttyChunks[1], /vision critic · claude-sonnet-5\.5/);
+  live.stop();
+  assert.equal(ttyChunks.at(-1), '\r\x1b[2K');
 });

@@ -8,6 +8,7 @@ import {
 } from './constants.mjs';
 import { runInstall } from './install.mjs';
 import { startMcpStdioServer } from './mcp-server.mjs';
+import { formatTargetLabel, startCliProgress } from './progress.mjs';
 import { runAudit, runGates, runInitRules } from './tools.mjs';
 
 const HELP_TEXT = `${PACKAGE_NAME} v${PACKAGE_VERSION}
@@ -166,7 +167,11 @@ function formatGatesHuman(res) {
     for (const w of res.warnings) lines.push(`  - ${w}`);
   }
 
-  lines.push('', `Next: ${res.loop_guidance}`);
+  const nextHint =
+    res.verdict === 'PASS'
+      ? `Run full visual & brand audit: npx getbrandon audit ${res.url} (needs OPENROUTER_API_KEY, or add --dry-run)`
+      : `Fix ONLY the ${res.blockers.length} failed gate(s) above, then re-run: npx getbrandon gates ${res.url}`;
+  lines.push('', `Next: ${nextHint}`);
   return `${lines.join('\n')}\n`;
 }
 
@@ -219,7 +224,11 @@ function formatAuditHuman(res) {
     for (const w of res.warnings) lines.push(`  - ${w}`);
   }
 
-  lines.push('', `Guidance: ${res.loop_guidance}`);
+  const cliGuidance = String(res.loop_guidance || '').replace(
+    /\bre-run brandon_audit\b/,
+    `re-run "npx getbrandon audit ${res.url}"`
+  );
+  lines.push('', `Guidance: ${cliGuidance}`);
   return `${lines.join('\n')}\n`;
 }
 
@@ -322,17 +331,32 @@ export async function runCli(
         return 2;
       }
 
-      const result = await runGates({
-        url,
-        widths: flags.widths,
-        region: flags.region,
-        site: Boolean(flags.site),
-        legal: flags.legal,
-        require_webfonts: Boolean(flags['require-webfonts']),
-        max_blockers: parseOptionalInt(flags['max-blockers'], 'max-blockers'),
-        timeout_ms: parseOptionalInt(flags.timeout, 'timeout'),
-        chrome_path: flags.chrome,
+      const targetLabel = formatTargetLabel(url);
+      const widthsLabel = flags.widths || DEFAULT_WIDTHS.join(',');
+      const siteTag = flags.site ? ', site' : '';
+      const progress = startCliProgress({
+        stream: stderr,
+        env,
+        enabled: !flags.json,
+        initialLabel: `launch gates · ${targetLabel} (${widthsLabel}px${siteTag})`,
       });
+
+      let result;
+      try {
+        result = await runGates({
+          url,
+          widths: flags.widths,
+          region: flags.region,
+          site: Boolean(flags.site),
+          legal: flags.legal,
+          require_webfonts: Boolean(flags['require-webfonts']),
+          max_blockers: parseOptionalInt(flags['max-blockers'], 'max-blockers'),
+          timeout_ms: parseOptionalInt(flags.timeout, 'timeout'),
+          chrome_path: flags.chrome,
+        });
+      } finally {
+        progress.stop();
+      }
 
       stdout.write(flags.json ? `${JSON.stringify(result, null, 2)}\n` : formatGatesHuman(result));
       return result.verdict === 'PASS' ? 0 : 1;
@@ -366,28 +390,68 @@ export async function runCli(
         return 2;
       }
 
-      const result = await runAudit(
-        {
-          url,
-          rules_path: flags.rules,
-          cwd: flags.cwd,
-          model: flags.model,
-          ensemble: Boolean(flags.ensemble),
-          threshold: parseOptionalFloat(flags.threshold, 'threshold'),
-          max_blockers: parseOptionalInt(flags['max-blockers'], 'max-blockers'),
-          widths: flags.widths,
-          region: flags.region,
-          site: Boolean(flags.site),
-          legal: flags.legal,
-          require_webfonts: Boolean(flags['require-webfonts']),
-          dry_run: Boolean(flags['dry-run']),
-          keep_evidence_dir: flags['keep-evidence'],
-          reasoning_effort: flags['reasoning-effort'],
-          timeout_ms: parseOptionalInt(flags.timeout, 'timeout'),
-          chrome_path: flags.chrome,
-        },
-        { env, fetchImpl }
-      );
+      const targetLabel = formatTargetLabel(url);
+      const widthsLabel = flags.widths || DEFAULT_WIDTHS.join(',');
+      const siteTag = flags.site ? ', site' : '';
+      let progress = null;
+
+      let result;
+      try {
+        result = await runAudit(
+          {
+            url,
+            rules_path: flags.rules,
+            cwd: flags.cwd,
+            model: flags.model,
+            ensemble: Boolean(flags.ensemble),
+            threshold: parseOptionalFloat(flags.threshold, 'threshold'),
+            max_blockers: parseOptionalInt(flags['max-blockers'], 'max-blockers'),
+            widths: flags.widths,
+            region: flags.region,
+            site: Boolean(flags.site),
+            legal: flags.legal,
+            require_webfonts: Boolean(flags['require-webfonts']),
+            dry_run: Boolean(flags['dry-run']),
+            keep_evidence_dir: flags['keep-evidence'],
+            reasoning_effort: flags['reasoning-effort'],
+            timeout_ms: parseOptionalInt(flags.timeout, 'timeout'),
+            chrome_path: flags.chrome,
+          },
+          {
+            env,
+            fetchImpl,
+            onProgress(event) {
+              if (event?.stage === 'capture' && !progress) {
+                progress = startCliProgress({
+                  stream: stderr,
+                  env,
+                  enabled: !flags.json,
+                  initialLabel: `capturing evidence · ${targetLabel} (${widthsLabel}px${siteTag})`,
+                });
+              } else if (event?.stage === 'critic') {
+                const modelList = Array.isArray(event.models) ? event.models : [];
+                const modelTag =
+                  modelList.length > 1
+                    ? `${modelList.length}-model ensemble`
+                    : (modelList[0] || DEFAULT_MODEL).split('/').pop();
+                const label = `vision critic · ${modelTag}${event.dryRun ? ' (dry-run)' : ''}`;
+                if (progress) {
+                  progress.update(label);
+                } else {
+                  progress = startCliProgress({
+                    stream: stderr,
+                    env,
+                    enabled: !flags.json,
+                    initialLabel: label,
+                  });
+                }
+              }
+            },
+          }
+        );
+      } finally {
+        progress?.stop();
+      }
 
       stdout.write(flags.json ? `${JSON.stringify(result, null, 2)}\n` : formatAuditHuman(result));
       return result.verdict === 'PASS' ? 0 : 1;

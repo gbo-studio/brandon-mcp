@@ -63,10 +63,10 @@ jobs:
       - name: Verify tarball contents
         run: npm pack --dry-run
 
-      - name: Publish to npm with provenance
+      - name: Stage release on npm with provenance
         run: |
           if [ "${{ inputs.dry_run }}" = "true" ]; then
-            npm publish --dry-run --access public
+            npm stage publish --dry-run --access public
           else
-            npm publish --provenance --access public
+            npm stage publish --provenance --access public
           fi

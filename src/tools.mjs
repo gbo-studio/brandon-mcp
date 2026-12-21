@@ -320,7 +320,10 @@ export function resolveModelsForAudit({ model, ensemble, env = process.env } = {
   return [explicit || fromEnv || DEFAULT_MODEL];
 }
 
-export async function runAudit(args = {}, { env = process.env, fetchImpl = globalThis.fetch } = {}) {
+export async function runAudit(
+  args = {},
+  { env = process.env, fetchImpl = globalThis.fetch, onProgress = null } = {}
+) {
   const cwd = path.resolve(String(args.cwd || process.cwd()));
   const dryRun = Boolean(args.dry_run);
   const ensemble = Boolean(args.ensemble);
@@ -370,6 +373,12 @@ export async function runAudit(args = {}, { env = process.env, fetchImpl = globa
   const warnings = [];
 
   try {
+    onProgress?.({
+      stage: 'capture',
+      widths: args.widths ?? DEFAULT_WIDTHS,
+      site: Boolean(args.site),
+    });
+
     const { report: auditReport } = await runBundledAudit({
       url: args.url,
       widths: args.widths ?? DEFAULT_WIDTHS,
@@ -426,6 +435,12 @@ export async function runAudit(args = {}, { env = process.env, fetchImpl = globa
     });
 
     const models = resolveModelsForAudit({ model: args.model, ensemble, env });
+
+    onProgress?.({
+      stage: 'critic',
+      models,
+      dryRun,
+    });
 
     const calls = await Promise.allSettled(
       models.map(async (modelId) => {
