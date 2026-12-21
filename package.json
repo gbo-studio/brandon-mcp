@@ -1,6 +1,6 @@
 {
   "name": "getbrandon",
-  "version": "0.5.0",
+  "version": "0.4.2",
   "description": "The design gate for coding agents — open, free, BYOK MCP server and CLI PR gate for deterministic launch gates, calibrated visual audits, and brandon.md / DESIGN.md enforcement.",
   "type": "module",
   "license": "Apache-2.0",

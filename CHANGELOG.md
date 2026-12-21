@@ -2,7 +2,7 @@
 
 All notable changes to `getbrandon` are documented in this file.
 
-## [0.5.0] — 2026-12-21
+## [0.4.2] — 2026-12-21
 
 ### Added
 - **Multi-provider BYOK vision critic (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` / `GOOGLE_API_KEY`, `OPENROUTER_API_KEY`):** Run `npx getbrandon audit` or `brandon_audit` directly with Anthropic (`claude-sonnet-5-5`), OpenAI (`gpt-6.2-sol`), Google Gemini (`gemini-4-neon`), or OpenRouter (`anthropic/claude-sonnet-5.5`) — zero extra dependencies, native Node `fetch`.

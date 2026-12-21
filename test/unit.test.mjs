@@ -719,7 +719,7 @@ test('v1.4.0 capture_status and capture_issues propagate into prompt summary and
   assert.ok(verdict.warnings.some((w) => /blocked automated capture/i.test(w)));
 });
 
-test('v0.5.0 buildCheckedGates enumerates 14 page gates + 7 site gates with pass/fail/skipped states', () => {
+test('v0.4.2 buildCheckedGates enumerates 14 page gates + 7 site gates with pass/fail/skipped states', () => {
   const report = {
     widths: [
       { viewportWidth: 1440, contrastChecked: 24, loadedFonts: ['Geist', 'Geist Mono'], usesRevealGate: true },
@@ -764,7 +764,7 @@ test('v0.5.0 buildCheckedGates enumerates 14 page gates + 7 site gates with pass
   assert.equal(byKey['site:privacy'].detail, 'Reachable (/privacy)');
 });
 
-test('v0.5.0 multi-provider routing auto-detects keys, ignores ${...} templates, and supports direct multi-key ensemble', () => {
+test('v0.4.2 multi-provider routing auto-detects keys, ignores ${...} templates, and supports direct multi-key ensemble', () => {
   assert.equal(isUnexpandedEnvPlaceholder('${OPENROUTER_API_KEY}'), true);
   assert.equal(isUnexpandedEnvPlaceholder('${env:ANTHROPIC_API_KEY}'), true);
   assert.equal(isUnexpandedEnvPlaceholder('sk-ant-real-key'), false);
@@ -817,7 +817,7 @@ test('v0.5.0 multi-provider routing auto-detects keys, ignores ${...} templates,
   );
 });
 
-test('v0.5.0 direct Anthropic, OpenAI, and Gemini vision clients send native payloads, parse output, and surface auth errors', async () => {
+test('v0.4.2 direct Anthropic, OpenAI, and Gemini vision clients send native payloads, parse output, and surface auth errors', async () => {
   const sampleImage = [
     { filename: 'w1440-top.jpg', dataUrl: 'data:image/jpeg;base64,AAAA' },
   ];
