@@ -2,6 +2,11 @@
 
 All notable changes to `getbrandon` are documented in this file.
 
+## [0.4.5]
+
+### Added
+- **Official MCP Registry & Directory metadata:** Added `mcpName` (`io.github.gbo-studio/brandon`), `server.json` (MCP Registry schema `2025-12-11`), `glama.json` maintainer verification, and a GitHub Actions OIDC workflow (`publish-mcp.yml`) for publishing directly to the Official MCP Registry and GitHub MCP Registry.
+
 ## [0.4.4]
 
 ### Added

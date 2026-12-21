@@ -1,6 +1,7 @@
 {
   "name": "getbrandon",
-  "version": "0.4.4",
+  "version": "0.4.5",
+  "mcpName": "io.github.gbo-studio/brandon",
   "description": "The design gate for coding agents — open, free, BYOK MCP server and CLI PR gate for deterministic launch gates, calibrated visual audits, and brandon.md / DESIGN.md enforcement.",
   "type": "module",
   "license": "Apache-2.0",
@@ -51,7 +52,9 @@
     "README.md",
     "CHANGELOG.md",
     "LICENSE",
-    "NOTICE"
+    "NOTICE",
+    "server.json",
+    "glama.json"
   ],
   "engines": {
     "node": ">=22.0.0"
