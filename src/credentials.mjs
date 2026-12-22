@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isUnexpandedEnvPlaceholder } from './openrouter.mjs';
+import { assertNotSymlink, atomicWriteFileSync } from './security.mjs';
 
 export const CREDENTIAL_PROVIDERS = ['anthropic', 'openai', 'gemini', 'openrouter'];
 
@@ -114,20 +115,19 @@ export function loadDotEnvFiles(cwd) {
   const sources = {};
   if (!cwd) return { values: merged, sources };
 
-  // .env.local takes priority over .env
+  // .env.local takes priority over .env (never follow symlinks)
   for (const filename of ['.env', '.env.local']) {
     const full = path.join(cwd, filename);
-    if (!fs.existsSync(full)) continue;
     try {
-      const stat = fs.statSync(full);
-      if (!stat.isFile() || stat.size > 256 * 1024) continue;
+      const stat = fs.lstatSync(full);
+      if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 256 * 1024) continue;
       const parsed = parseDotEnv(fs.readFileSync(full, 'utf8'));
       for (const [k, v] of Object.entries(parsed)) {
         merged[k] = v;
         sources[k] = filename;
       }
     } catch {
-      // Ignore unreadable dotenv files gracefully
+      // Ignore missing or unreadable dotenv files gracefully
     }
   }
   return { values: merged, sources };
@@ -138,10 +138,14 @@ export function loadDotEnvFiles(cwd) {
  */
 export function loadCredentialsFile({ env = process.env, allowHomedirFallback = false } = {}) {
   const filePath = resolveCredentialsPath({ env, allowHomedirFallback });
-  if (!filePath || !fs.existsSync(filePath)) {
+  if (!filePath) {
     return { path: filePath, keys: {} };
   }
   try {
+    const stat = fs.lstatSync(filePath);
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 256 * 1024) {
+      return { path: filePath, keys: {} };
+    }
     const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
     const keys = {};
     const sourceObj = raw && typeof raw.keys === 'object' && raw.keys ? raw.keys : {};
@@ -177,12 +181,14 @@ export function saveProviderKey(provider, apiKey, { env = process.env } = {}) {
   }
 
   const dir = path.dirname(filePath);
+  assertNotSymlink(dir, 'credentials directory');
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   try {
     fs.chmodSync(dir, 0o700);
   } catch {
     // Ignore on platforms where chmod is unsupported
   }
+  assertNotSymlink(filePath, 'credentials.json');
 
   const existing = loadCredentialsFile({ env, allowHomedirFallback: true }).keys;
   const payload = {
@@ -194,15 +200,9 @@ export function saveProviderKey(provider, apiKey, { env = process.env } = {}) {
     },
   };
 
-  fs.writeFileSync(filePath, `${JSON.stringify(payload, null, 2)}\n`, {
-    encoding: 'utf8',
+  atomicWriteFileSync(filePath, `${JSON.stringify(payload, null, 2)}\n`, {
     mode: 0o600,
   });
-  try {
-    fs.chmodSync(filePath, 0o600);
-  } catch {
-    // Ignore on platforms where chmod is unsupported
-  }
 
   return {
     provider: id,
@@ -222,6 +222,7 @@ export function clearProviderKeys(provider = null, { env = process.env } = {}) {
       path: formatCredentialsDisplayPath(filePath, { env }),
     };
   }
+  assertNotSymlink(filePath, 'credentials.json');
 
   const existing = loadCredentialsFile({ env, allowHomedirFallback: true }).keys;
   if (!provider) {
@@ -258,15 +259,9 @@ export function clearProviderKeys(provider = null, { env = process.env } = {}) {
       updated_at: new Date().toISOString(),
       keys: existing,
     };
-    fs.writeFileSync(filePath, `${JSON.stringify(payload, null, 2)}\n`, {
-      encoding: 'utf8',
+    atomicWriteFileSync(filePath, `${JSON.stringify(payload, null, 2)}\n`, {
       mode: 0o600,
     });
-    try {
-      fs.chmodSync(filePath, 0o600);
-    } catch {
-      // Ignore
-    }
   }
 
   return {

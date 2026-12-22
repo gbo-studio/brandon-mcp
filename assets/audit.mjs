@@ -20,6 +20,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  buildSafeChildEnv,
+  isLoopbackHostname,
+  safeFetch,
+  validateTargetUrl,
+} from '../src/security.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIRECTIONS_MD = path.resolve(__dirname, './directions.md');
@@ -59,12 +65,14 @@ function parseArgs(argv) {
     region: 'eu',
     legal: 'auto',
     maxPages: 6,
+    allowFile: false,
   };
 
   for (const arg of argv) {
     if (arg === '--json') opts.json = true;
     else if (arg === '--require-webfonts') opts.requireWebfonts = true;
     else if (arg === '--site') opts.site = true;
+    else if (arg === '--allow-file') opts.allowFile = true;
     else if (arg === '--evidence') opts.evidence = '';
     else if (arg.startsWith('--evidence=')) opts.evidence = arg.slice('--evidence='.length);
     else if (arg === '--help' || arg === '-h') {
@@ -97,6 +105,9 @@ function parseArgs(argv) {
   if (!/^(https?|file):\/\//i.test(opts.url)) {
     throw new Error(`URL must start with http://, https://, or file:// (got "${opts.url}")`);
   }
+  if (/^file:\/\//i.test(opts.url) && !opts.allowFile) {
+    throw new Error('file:// URLs are disabled by default. Pass --allow-file to audit a local file explicitly.');
+  }
   if (opts.evidence !== null) {
     opts.evidenceDir = path.resolve(
       opts.evidence || path.join('audit-evidence', new Date().toISOString().replace(/[:.]/g, '-'))
@@ -128,7 +139,11 @@ Options:
 
 function findChrome(explicitPath) {
   if (explicitPath) {
-    if (fs.existsSync(explicitPath)) return explicitPath;
+    try {
+      if (fs.existsSync(explicitPath) && fs.statSync(explicitPath).isFile()) return explicitPath;
+    } catch {
+      // fall through to error
+    }
     throw new Error(`Chrome binary not found at ${explicitPath}`);
   }
 
@@ -190,7 +205,6 @@ async function launchChrome(chromePath) {
     '--disable-background-networking',
     '--disable-sync',
     '--disable-extensions',
-    '--disable-popup-blocking',
     '--mute-audio',
     '--autoplay-policy=no-user-gesture-required',
     `--user-data-dir=${userDataDir}`,
@@ -200,7 +214,10 @@ async function launchChrome(chromePath) {
   }
   args.push('about:blank');
 
-  const proc = spawn(chromePath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+  const proc = spawn(chromePath, args, {
+    stdio: ['ignore', 'ignore', 'pipe'],
+    env: buildSafeChildEnv(process.env),
+  });
 
   const wsEndpoint = await new Promise((resolve, reject) => {
     let stderr = '';
@@ -230,7 +247,17 @@ async function launchChrome(chromePath) {
 
   const cleanup = () => {
     try {
-      if (!proc.killed) proc.kill('SIGTERM');
+      if (!proc.killed && proc.exitCode === null) {
+        proc.kill('SIGTERM');
+        const killTimer = setTimeout(() => {
+          try {
+            if (!proc.killed && proc.exitCode === null) proc.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        }, 2000);
+        killTimer.unref?.();
+      }
     } catch {
       // ignore
     }
@@ -2748,6 +2775,7 @@ async function runPagePass(cdp, url, { width, height, mode, timeoutMs, evidence 
     await cdp.send('Runtime.enable', {}, sessionId);
     await cdp.send('Log.enable', {}, sessionId);
     await cdp.send('Network.enable', {}, sessionId);
+    await cdp.send('Browser.setDownloadBehavior', { behavior: 'deny', browserContextId }).catch(() => {});
     await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 768 }, sessionId);
     if (mode === 'reduced-motion') {
       await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] }, sessionId);
@@ -2764,6 +2792,9 @@ async function runPagePass(cdp, url, { width, height, mode, timeoutMs, evidence 
     const docStatusByFrame = new Map();
     let firstDocStatus = null;
     const offs = [
+      cdp.on(sessionId, 'Page.javascriptDialogOpening', () => {
+        cdp.send('Page.handleJavaScriptDialog', { accept: false }, sessionId).catch(() => {});
+      }),
       cdp.on(sessionId, 'Runtime.consoleAPICalled', (p) => {
         if (p.type === 'error') {
           const text = (p.args || []).map((a) => a.value ?? a.description ?? '').join(' ').trim();
@@ -2892,32 +2923,51 @@ async function runPagePass(cdp, url, { width, height, mode, timeoutMs, evidence 
 // Site scope
 // ---------------------------------------------------------------------------
 
-async function fetchInfo(u, { redirect = 'follow', body = false } = {}) {
+async function fetchInfo(u, { redirect = 'follow', body = false, allowLoopback = false } = {}) {
   try {
-    const r = await fetch(u, { redirect, signal: AbortSignal.timeout(10000) });
-    const text = body ? await r.text() : '';
-    if (!body) {
-      try { await r.body?.cancel(); } catch {}
-    }
-    return { status: r.status, type: r.headers.get('content-type') || '', location: r.headers.get('location'), text };
+    const r = await safeFetch(u, {
+      redirect,
+      body,
+      allowLoopback,
+      timeoutMs: 10000,
+    });
+    return {
+      status: r.status,
+      type: r.type || '',
+      location: r.location || null,
+      text: r.text || '',
+      ...(r.error ? { error: r.error } : {}),
+    };
   } catch (e) {
     return { status: 0, error: String(e.message || e), text: '' };
   }
 }
 
 async function siteChecks(startUrl, start, opts) {
-  const origin = new URL(startUrl).origin;
+  const parsedStart = new URL(startUrl);
+  const origin = parsedStart.origin;
+  const originIsLoopback = isLoopbackHostname(parsedStart.hostname);
   const lang = (start.docLang || '').toLowerCase();
 
   const probe = `${origin}/__brandon-404-check-${Math.random().toString(36).slice(2, 8)}`;
-  const nf = await fetchInfo(probe, { redirect: 'manual', body: true });
+  const nf = await fetchInfo(probe, { redirect: 'manual', body: true, allowLoopback: originIsLoopback });
   const notFound = { url: probe, status: nf.status, redirectedTo: nf.location || null, error: nf.error || null };
 
-  const robots = await fetchInfo(`${origin}/robots.txt`, { body: true });
-  const sitemapRefs = robots.status === 200 ? [...robots.text.matchAll(/^\s*sitemap:\s*(\S+)/gim)].map((m) => m[1]) : [];
+  const robots = await fetchInfo(`${origin}/robots.txt`, { body: true, allowLoopback: originIsLoopback });
+  const rawSitemapRefs = robots.status === 200 ? [...robots.text.matchAll(/^\s*sitemap:\s*(\S+)/gim)].map((m) => m[1]) : [];
+  // Restrict robots.txt Sitemap probes to the audited origin (prevents SSRF via crafted robots.txt)
+  const sitemapRefs = rawSitemapRefs
+    .filter((u) => {
+      try {
+        return new URL(u).origin === origin;
+      } catch {
+        return false;
+      }
+    })
+    .slice(0, 5);
   let sitemap = { ok: false, url: null };
   for (const u of [...sitemapRefs, `${origin}/sitemap.xml`, `${origin}/sitemap-index.xml`, `${origin}/sitemap_index.xml`]) {
-    const r = await fetchInfo(u, { body: true });
+    const r = await fetchInfo(u, { body: true, allowLoopback: originIsLoopback });
     if (r.status === 200 && /<(urlset|sitemapindex)\b/i.test(r.text)) {
       sitemap = { ok: true, url: u };
       break;
@@ -2926,7 +2976,7 @@ async function siteChecks(startUrl, start, opts) {
 
   const sameOrigin = (start.links || []).filter((l) => { try { return new URL(l.href).origin === origin; } catch { return false; } });
   const find = (re) => sameOrigin.find((l) => re.test(l.href) || re.test(l.text));
-  const check = async (l) => (l ? { href: l.href, status: (await fetchInfo(l.href)).status } : null);
+  const check = async (l) => (l ? { href: l.href, status: (await fetchInfo(l.href, { allowLoopback: originIsLoopback })).status } : null);
   const legal = {
     privacy: await check(find(/privacy|datenschutz|data-?protection|confidentialit|privacidad|privacit|integritet/i)),
     imprint: await check(find(/impressum|imprint|legal[-\s]?notice|mentions[-\s]?l[eé]gales|aviso[-\s]?legal/i)),
@@ -2935,15 +2985,15 @@ async function siteChecks(startUrl, start, opts) {
   const imprintRequired = opts.legal === 'de' || (opts.legal === 'auto' && lang.startsWith('de'));
 
   const ogUrl = start.semantics?.ogImage || null;
-  let og = ogUrl ? await fetchInfo(ogUrl) : null;
+  let og = ogUrl ? await fetchInfo(ogUrl, { allowLoopback: originIsLoopback }) : null;
   let ogLocalFallback = false;
   if (ogUrl && (!og || og.status !== 200 || !/^image\//i.test(og.type || ''))) {
     try {
       const targetU = new URL(startUrl);
       const ogU = new URL(ogUrl);
-      const isLocalHost = /^(localhost|127\.0\.0\.1|\[::1\]|::1)$/i.test(targetU.hostname);
+      const isLocalHost = isLoopbackHostname(targetU.hostname);
       if (isLocalHost && ogU.origin !== targetU.origin && ogU.pathname && ogU.pathname !== '/') {
-        const localOg = await fetchInfo(`${targetU.origin}${ogU.pathname}${ogU.search}`);
+        const localOg = await fetchInfo(`${targetU.origin}${ogU.pathname}${ogU.search}`, { allowLoopback: true });
         if (localOg && localOg.status === 200 && /^image\//i.test(localOg.type || '')) {
           og = localOg;
           ogLocalFallback = true;
@@ -3441,6 +3491,9 @@ async function main() {
   let opts;
   try {
     opts = parseArgs(process.argv.slice(2));
+    if (/^https?:/i.test(opts.url)) {
+      await validateTargetUrl(opts.url);
+    }
   } catch (err) {
     console.error(`Error: ${err.message}`);
     process.exit(2);

@@ -4,19 +4,16 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   brandon-acceptance:
     runs-on: ubuntu-latest
-    env:
-      # Set any one BYOK key as a repository secret (omit all to run deterministic Launch Gates only)
-      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
 
@@ -38,8 +35,18 @@ jobs:
             --json
 
       - name: Run calibrated Brandon Acceptance Audit (BYOK)
-        if: env.OPENROUTER_API_KEY != '' || env.ANTHROPIC_API_KEY != '' || env.OPENAI_API_KEY != '' || env.GEMINI_API_KEY != ''
+        env:
+          # Scoped only to this step so build/preview scripts never see API keys.
+          # Set any one BYOK key as a repository secret (omit all to run deterministic Launch Gates only).
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
+          if [ -z "${OPENROUTER_API_KEY}${ANTHROPIC_API_KEY}${OPENAI_API_KEY}${GEMINI_API_KEY}" ]; then
+            echo "No BYOK API key configured; skipping AI acceptance audit."
+            exit 0
+          fi
           npx -y getbrandon audit http://localhost:4173 \
             --threshold=6.46 \
             --max-blockers=5 \
@@ -48,7 +55,7 @@ jobs:
 
       - name: Upload audit evidence on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: brandon-evidence
           path: |

@@ -9,6 +9,7 @@ import {
   DEFAULT_TIMEOUT_MS,
   DEFAULT_WIDTHS,
 } from './constants.mjs';
+import { buildSafeChildEnv, validateTargetUrl } from './security.mjs';
 
 const activeTempDirs = new Set();
 
@@ -106,6 +107,7 @@ export async function runBundledAudit({
   maxPages = 6,
 } = {}) {
   const validUrl = assertValidTargetUrl(url);
+  await validateTargetUrl(validUrl);
   const validWidths = normalizeWidths(widths);
   const validRegion = normalizeRegion(region);
   const validLegal = normalizeLegal(legal);
@@ -145,7 +147,7 @@ export async function runBundledAudit({
   return await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, args, {
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: process.env,
+      env: buildSafeChildEnv(process.env),
     });
 
     const stdoutChunks = [];

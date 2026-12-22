@@ -98,7 +98,13 @@ export async function handleJsonRpcMessage(msg, ctx = {}) {
     }
 
     try {
-      const result = await dispatchToolCall(toolName, toolArgs || {}, ctx);
+      const mcpCtx = {
+        ...ctx,
+        mcpMode: true,
+        workspaceRoot:
+          ctx?.workspaceRoot || process.env.BRANDON_WORKSPACE_ROOT || process.cwd(),
+      };
+      const result = await dispatchToolCall(toolName, toolArgs || {}, mcpCtx);
       return makeSuccess(id, {
         content: [
           {

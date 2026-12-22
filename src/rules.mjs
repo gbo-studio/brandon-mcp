@@ -2,6 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { AUTO_DISCOVER_RULE_PATHS, MAX_RULES_CHARS } from './constants.mjs';
 import { formatPublicPath } from './paths.mjs';
+import {
+  assertNotSymlink,
+  atomicWriteFileSync,
+  resolveConfinedPath,
+} from './security.mjs';
 
 export const BRANDON_POLICY_TEMPLATE = `# Brandon Policy & Exceptions
 
@@ -363,10 +368,19 @@ export function initRules({
   overwrite = false,
   cwd = process.cwd(),
   mode = 'auto',
+  workspaceRoot = null,
 } = {}) {
-  const targetDir = path.resolve(String(dir || process.cwd()));
+  const targetDir = workspaceRoot
+    ? resolveConfinedPath(String(dir || workspaceRoot), {
+        rootDir: workspaceRoot,
+        baseDir: workspaceRoot,
+        label: 'dir',
+      })
+    : path.resolve(String(dir || process.cwd()));
+  assertNotSymlink(targetDir, 'target directory');
   fs.mkdirSync(targetDir, { recursive: true });
   const targetPath = path.join(targetDir, 'brandon.md');
+  assertNotSymlink(targetPath, 'brandon.md');
   const publicPath = formatPublicPath(targetPath, { cwd });
   const existed = fs.existsSync(targetPath);
 
@@ -379,11 +393,17 @@ export function initRules({
   }
 
   const designMdPath = path.join(targetDir, 'DESIGN.md');
-  const hasDesignMd = fs.existsSync(designMdPath) && fs.statSync(designMdPath).isFile();
+  let hasDesignMd = false;
+  try {
+    const lstat = fs.lstatSync(designMdPath);
+    hasDesignMd = lstat.isFile() && !lstat.isSymbolicLink();
+  } catch {
+    hasDesignMd = false;
+  }
   const usePolicy = mode === 'policy' || (mode === 'auto' && hasDesignMd);
   const template = usePolicy ? BRANDON_POLICY_TEMPLATE : BRANDON_RULES_TEMPLATE;
 
-  fs.writeFileSync(targetPath, template, 'utf8');
+  atomicWriteFileSync(targetPath, template);
   return {
     created: true,
     path: publicPath,
@@ -440,13 +460,54 @@ function readRulesFile(resolvedPath, source, displayLabel) {
  * from `DESIGN.md` plus enforcement rules and intentional exceptions from the policy
  * file — while keeping `filename` and `path` pointing to the primary policy file.
  */
-export function discoverBrandRules({ rulesPath = null, cwd = process.cwd() } = {}) {
-  const baseDir = path.resolve(String(cwd || process.cwd()));
+function isSafeRegularRulesFile(filePath, baseDir) {
+  try {
+    // Reject symlinks on the file itself and any intermediate directory inside baseDir
+    const rel = path.relative(baseDir, filePath);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return false;
+    const parts = rel.split(path.sep);
+    let cursor = baseDir;
+    for (let i = 0; i < parts.length; i++) {
+      cursor = path.join(cursor, parts[i]);
+      const st = fs.lstatSync(cursor);
+      if (st.isSymbolicLink()) return false;
+      if (i === parts.length - 1) return st.isFile();
+      if (!st.isDirectory()) return false;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function discoverBrandRules({
+  rulesPath = null,
+  cwd = process.cwd(),
+  workspaceRoot = null,
+  requireExtensions = null,
+} = {}) {
+  const baseDir = workspaceRoot
+    ? resolveConfinedPath(String(cwd || workspaceRoot), {
+        rootDir: workspaceRoot,
+        baseDir: workspaceRoot,
+        label: 'cwd',
+      })
+    : path.resolve(String(cwd || process.cwd()));
 
   if (rulesPath && String(rulesPath).trim()) {
     const rawPath = String(rulesPath).trim();
-    const resolved = path.isAbsolute(rawPath) ? rawPath : path.resolve(baseDir, rawPath);
-    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+    const resolved = workspaceRoot
+      ? resolveConfinedPath(rawPath, {
+          rootDir: workspaceRoot,
+          baseDir,
+          label: 'rules_path',
+          requireExtensions,
+        })
+      : path.isAbsolute(rawPath)
+        ? path.resolve(rawPath)
+        : path.resolve(baseDir, rawPath);
+    assertNotSymlink(resolved, 'rules_path');
+    if (!fs.existsSync(resolved) || !fs.lstatSync(resolved).isFile()) {
       throw new Error(`Brand rules file not found: ${formatPublicPath(resolved, { cwd: baseDir })}`);
     }
     return readRulesFile(resolved, 'explicit', path.basename(resolved));
@@ -458,7 +519,7 @@ export function discoverBrandRules({ rulesPath = null, cwd = process.cwd() } = {
 
   for (const rel of AUTO_DISCOVER_RULE_PATHS) {
     const candidate = path.resolve(baseDir, rel);
-    if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) continue;
+    if (!isSafeRegularRulesFile(candidate, baseDir)) continue;
     const raw = fs.readFileSync(candidate, 'utf8').trim();
     if (!raw) continue;
 

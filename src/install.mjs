@@ -7,6 +7,11 @@ import {
   generateScannedDesignMd,
   formatScanSummary,
 } from './scanner.mjs';
+import {
+  assertNotSymlink,
+  assertSafePackageSpec,
+  atomicWriteFileSync,
+} from './security.mjs';
 
 export const SUPPORTED_PROVIDERS = ['claude', 'cursor', 'copilot', 'codex'];
 
@@ -70,7 +75,7 @@ export const PROVIDER_CONFIGS = {
     format: 'toml',
     sectionHeader: '[mcp_servers.brandon]',
     block: (pkg) =>
-      `[mcp_servers.brandon]\ncommand = "npx"\nargs = ["-y", "${pkg}"]\n`,
+      `[mcp_servers.brandon]\ncommand = "npx"\nargs = ["-y", ${JSON.stringify(String(pkg))}]\n`,
   },
 };
 
@@ -160,6 +165,7 @@ function upsertJsonProvider(targetDir, spec, pkgName, { force, dryRun }) {
   let doc = {};
 
   if (fileExists) {
+    assertNotSymlink(absPath, spec.relPath);
     const raw = fs.readFileSync(absPath, 'utf8').trim();
     if (raw) {
       try {
@@ -218,8 +224,11 @@ function upsertJsonProvider(targetDir, spec, pkgName, { force, dryRun }) {
   const serialized = `${JSON.stringify(nextDoc, null, 2)}\n`;
 
   if (!dryRun) {
-    fs.mkdirSync(path.dirname(absPath), { recursive: true });
-    fs.writeFileSync(absPath, serialized, 'utf8');
+    const parentDir = path.dirname(absPath);
+    assertNotSymlink(parentDir, path.dirname(spec.relPath));
+    assertNotSymlink(absPath, spec.relPath);
+    fs.mkdirSync(parentDir, { recursive: true });
+    atomicWriteFileSync(absPath, serialized);
   }
 
   return {
@@ -238,8 +247,11 @@ function upsertTomlProvider(targetDir, spec, pkgName, { force, dryRun }) {
 
   if (!fileExists) {
     if (!dryRun) {
-      fs.mkdirSync(path.dirname(absPath), { recursive: true });
-      fs.writeFileSync(absPath, block, 'utf8');
+      const parentDir = path.dirname(absPath);
+      assertNotSymlink(parentDir, path.dirname(spec.relPath));
+      assertNotSymlink(absPath, spec.relPath);
+      fs.mkdirSync(parentDir, { recursive: true });
+      atomicWriteFileSync(absPath, block);
     }
     return {
       provider: spec.id,
@@ -249,6 +261,7 @@ function upsertTomlProvider(targetDir, spec, pkgName, { force, dryRun }) {
     };
   }
 
+  assertNotSymlink(absPath, spec.relPath);
   const raw = fs.readFileSync(absPath, 'utf8');
   const match = headerRe.exec(raw);
   if (match && !force) {
@@ -277,8 +290,11 @@ function upsertTomlProvider(targetDir, spec, pkgName, { force, dryRun }) {
   }
 
   if (!dryRun) {
-    fs.mkdirSync(path.dirname(absPath), { recursive: true });
-    fs.writeFileSync(absPath, next, 'utf8');
+    const parentDir = path.dirname(absPath);
+    assertNotSymlink(parentDir, path.dirname(spec.relPath));
+    assertNotSymlink(absPath, spec.relPath);
+    fs.mkdirSync(parentDir, { recursive: true });
+    atomicWriteFileSync(absPath, next);
   }
 
   return {
@@ -299,6 +315,7 @@ export async function runInstall({
   dry_run = false,
   package_name = PACKAGE_NAME,
 } = {}) {
+  const safePackageName = assertSafePackageSpec(package_name);
   const targetDir = path.resolve(dir);
   const { providers, autoDetected } = resolveProviders(rawProviders, targetDir);
 
@@ -306,9 +323,9 @@ export async function runInstall({
   for (const id of providers) {
     const spec = PROVIDER_CONFIGS[id];
     if (spec.format === 'json') {
-      results.push(upsertJsonProvider(targetDir, spec, package_name, { force, dryRun: dry_run }));
+      results.push(upsertJsonProvider(targetDir, spec, safePackageName, { force, dryRun: dry_run }));
     } else {
-      results.push(upsertTomlProvider(targetDir, spec, package_name, { force, dryRun: dry_run }));
+      results.push(upsertTomlProvider(targetDir, spec, safePackageName, { force, dryRun: dry_run }));
     }
   }
 
@@ -339,7 +356,9 @@ export async function runInstall({
           bytes: Buffer.byteLength(content, 'utf8'),
         };
       } else {
-        fs.writeFileSync(path.join(targetDir, 'DESIGN.md'), content, 'utf8');
+        const designTarget = path.join(targetDir, 'DESIGN.md');
+        assertNotSymlink(designTarget, 'DESIGN.md');
+        atomicWriteFileSync(designTarget, content);
         designAction = {
           path: 'DESIGN.md',
           status: 'created',
@@ -379,7 +398,7 @@ export async function runInstall({
   }
 
   return {
-    package: package_name,
+    package: safePackageName,
     dry_run: Boolean(dry_run),
     auto_detected: autoDetected,
     providers,

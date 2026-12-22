@@ -32,6 +32,11 @@ import {
   runBundledAudit,
 } from './runner.mjs';
 import {
+  assertNotSymlink,
+  atomicWriteFileSync,
+  resolveConfinedPath,
+} from './security.mjs';
+import {
   aggregateEnsembleEvaluations,
   buildAuditVerdict,
   buildBlockers,
@@ -98,10 +103,6 @@ export const MCP_TOOLS = [
           minimum: 2000,
           maximum: 120000,
           description: 'Per-navigation timeout in milliseconds (default: 25000).',
-        },
-        chrome_path: {
-          type: 'string',
-          description: 'Optional explicit path to Chrome/Chromium binary.',
         },
       },
       required: ['url'],
@@ -223,16 +224,12 @@ export const MCP_TOOLS = [
           maximum: 120000,
           description: 'Per-navigation timeout in milliseconds (default: 25000).',
         },
-        chrome_path: {
-          type: 'string',
-          description: 'Optional explicit path to Chrome/Chromium binary.',
-        },
       },
       required: ['url'],
       additionalProperties: false,
     },
     annotations: {
-      readOnlyHint: true,
+      readOnlyHint: false,
       destructiveHint: false,
       idempotentHint: false,
       openWorldHint: true,
@@ -258,18 +255,77 @@ export const MCP_TOOLS = [
     },
     annotations: {
       readOnlyHint: false,
-      destructiveHint: false,
+      destructiveHint: true,
       idempotentHint: false,
       openWorldHint: false,
     },
   },
 ];
 
-export async function runInitRules(args = {}) {
+const MCP_RULES_EXTENSIONS = ['.md', '.markdown'];
+
+function resolveMcpWorkspaceRoot(ctx = {}) {
+  if (!ctx?.mcpMode) return null;
+  return path.resolve(
+    String(ctx.workspaceRoot || process.env.BRANDON_WORKSPACE_ROOT || process.cwd())
+  );
+}
+
+function assertChromePathAllowed(chromePath, ctx = {}) {
+  if (ctx?.mcpMode && chromePath !== undefined && chromePath !== null && String(chromePath).trim() !== '') {
+    const err = new Error(
+      'chrome_path cannot be supplied via MCP tool calls. Set CHROME_PATH in the server environment or pass --chrome-path from the CLI.'
+    );
+    err.code = 'CHROME_PATH_DISALLOWED';
+    throw err;
+  }
+}
+
+function resolveToolWorkingDir(rawDir, ctx = {}) {
+  const workspaceRoot = resolveMcpWorkspaceRoot(ctx);
+  if (!workspaceRoot) {
+    return path.resolve(String(rawDir || process.cwd()));
+  }
+  const requested = rawDir && String(rawDir).trim() ? String(rawDir).trim() : workspaceRoot;
+  return resolveConfinedPath(requested, {
+    rootDir: workspaceRoot,
+    baseDir: workspaceRoot,
+    label: 'cwd',
+  });
+}
+
+function persistStagedEvidence(stagingDir, destDir, persistedReport) {
+  assertNotSymlink(destDir, 'keep_evidence_dir');
+  fs.mkdirSync(destDir, { recursive: true });
+  const entries = fs.readdirSync(stagingDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (!entry.isFile() || entry.isSymbolicLink()) continue;
+    const srcPath = path.join(stagingDir, entry.name);
+    const dstPath = path.join(destDir, entry.name);
+    assertNotSymlink(dstPath, `evidence file (${entry.name})`);
+    const data = fs.readFileSync(srcPath);
+    atomicWriteFileSync(dstPath, data);
+  }
+  const auditJsonPath = path.join(destDir, 'audit.json');
+  assertNotSymlink(auditJsonPath, 'audit.json');
+  atomicWriteFileSync(auditJsonPath, JSON.stringify(persistedReport, null, 2));
+}
+
+export async function runInitRules(args = {}, ctx = {}) {
+  const workspaceRoot = resolveMcpWorkspaceRoot(ctx);
+  const targetDir = workspaceRoot
+    ? resolveConfinedPath(args.dir || workspaceRoot, {
+        rootDir: workspaceRoot,
+        baseDir: workspaceRoot,
+        label: 'dir',
+      })
+    : args.dir || process.cwd();
   return initRules({
-    dir: args.dir || process.cwd(),
+    dir: targetDir,
     overwrite: Boolean(args.overwrite),
+    cwd: workspaceRoot || process.cwd(),
     mode: args.mode || 'auto',
+    workspaceRoot,
   });
 }
 
@@ -304,8 +360,10 @@ function formatRulesAppliedMeta(brandRules, cwd) {
   };
 }
 
-export async function runGates(args = {}) {
-  const cwd = path.resolve(String(args.cwd || process.cwd()));
+export async function runGates(args = {}, ctx = {}) {
+  assertChromePathAllowed(args.chrome_path, ctx);
+  const workspaceRoot = resolveMcpWorkspaceRoot(ctx);
+  const cwd = resolveToolWorkingDir(args.cwd, ctx);
   const maxBlockers = Number.isFinite(Number(args.max_blockers))
     ? Math.max(1, Math.min(20, Math.round(Number(args.max_blockers))))
     : DEFAULT_MAX_BLOCKERS;
@@ -318,6 +376,8 @@ export async function runGates(args = {}) {
   const brandRules = discoverBrandRules({
     rulesPath: args.rules_path || null,
     cwd,
+    workspaceRoot,
+    requireExtensions: workspaceRoot ? MCP_RULES_EXTENSIONS : null,
   });
 
   const { report, durationMs, widths } = await runBundledAudit({
@@ -329,7 +389,7 @@ export async function runGates(args = {}) {
     requireWebfonts,
     evidenceDir: null,
     timeoutMs: args.timeout_ms ?? DEFAULT_TIMEOUT_MS,
-    chromePath: args.chrome_path ?? null,
+    chromePath: ctx?.mcpMode ? null : (args.chrome_path ?? null),
   });
 
   const gatesFailed = mapAuditGates(report);
@@ -400,9 +460,18 @@ export function resolveModelsForAudit({ model, ensemble, env = process.env } = {
 
 export async function runAudit(
   args = {},
-  { env = process.env, fetchImpl = globalThis.fetch, onProgress = null } = {}
+  {
+    env = process.env,
+    fetchImpl = globalThis.fetch,
+    onProgress = null,
+    mcpMode = false,
+    workspaceRoot: explicitWorkspaceRoot = null,
+  } = {}
 ) {
-  const cwd = path.resolve(String(args.cwd || process.cwd()));
+  const ctx = { mcpMode, workspaceRoot: explicitWorkspaceRoot };
+  assertChromePathAllowed(args.chrome_path, ctx);
+  const workspaceRoot = resolveMcpWorkspaceRoot(ctx);
+  const cwd = resolveToolWorkingDir(args.cwd, ctx);
   const dryRun = Boolean(args.dry_run);
   const ensemble = Boolean(args.ensemble);
   const explicitThreshold =
@@ -434,6 +503,8 @@ export async function runAudit(
   const brandRules = discoverBrandRules({
     rulesPath: args.rules_path || null,
     cwd,
+    workspaceRoot,
+    requireExtensions: workspaceRoot ? MCP_RULES_EXTENSIONS : null,
   });
 
   // Resolve provider(s), model(s), and BYOK API key(s) BEFORE launching Chrome so misconfigurations fail fast
@@ -448,13 +519,23 @@ export async function runAudit(
 
   const keepEvidencePath =
     typeof args.keep_evidence_dir === 'string' && args.keep_evidence_dir.trim()
-      ? path.isAbsolute(args.keep_evidence_dir.trim())
-        ? args.keep_evidence_dir.trim()
-        : path.resolve(cwd, args.keep_evidence_dir.trim())
+      ? workspaceRoot
+        ? resolveConfinedPath(args.keep_evidence_dir.trim(), {
+            rootDir: workspaceRoot,
+            baseDir: cwd,
+            label: 'keep_evidence_dir',
+          })
+        : path.isAbsolute(args.keep_evidence_dir.trim())
+          ? path.resolve(args.keep_evidence_dir.trim())
+          : path.resolve(cwd, args.keep_evidence_dir.trim())
       : null;
+  if (keepEvidencePath) {
+    assertNotSymlink(keepEvidencePath, 'keep_evidence_dir');
+  }
 
-  const evidenceDir = keepEvidencePath || createTempEvidenceDir('brandon-mcp-');
-  const isTempDir = !keepEvidencePath;
+  // Always capture into an isolated temporary staging dir so pre-existing files in
+  // keep_evidence_dir can never be read or exfiltrated to a vision provider.
+  const stagingDir = createTempEvidenceDir('brandon-mcp-');
 
   const startedAt = Date.now();
   const warnings = [];
@@ -476,9 +557,9 @@ export async function runAudit(
       site: Boolean(args.site),
       legal,
       requireWebfonts,
-      evidenceDir,
+      evidenceDir: stagingDir,
       timeoutMs: args.timeout_ms ?? DEFAULT_TIMEOUT_MS,
-      chromePath: args.chrome_path ?? null,
+      chromePath: mcpMode ? null : (args.chrome_path ?? null),
     });
 
     if (keepEvidencePath) {
@@ -493,14 +574,10 @@ export async function runAudit(
               },
             }
           : auditReport;
-      fs.writeFileSync(
-        path.join(evidenceDir, 'audit.json'),
-        JSON.stringify(persistedReport, null, 2),
-        'utf8'
-      );
+      persistStagedEvidence(stagingDir, keepEvidencePath, persistedReport);
     }
 
-    const inspected = inspectEvidenceDir(evidenceDir, auditReport);
+    const inspected = inspectEvidenceDir(stagingDir, auditReport);
     const selectedImages = selectEvidenceImages(inspected, {
       maxDesktopFrames,
       maxMobileFrames,
@@ -669,20 +746,18 @@ export async function runAudit(
       gateOptions: { legal, region, requireWebfonts },
     });
   } finally {
-    if (isTempDir) {
-      cleanupTempEvidenceDir(evidenceDir);
-    }
+    cleanupTempEvidenceDir(stagingDir);
   }
 }
 
 export async function dispatchToolCall(name, args = {}, ctx = {}) {
   switch (name) {
     case 'brandon_gates':
-      return await runGates(args);
+      return await runGates(args, ctx);
     case 'brandon_audit':
       return await runAudit(args, ctx);
     case 'brandon_init_rules':
-      return await runInitRules(args);
+      return await runInitRules(args, ctx);
     default: {
       const err = new Error(`Unknown tool: ${name}`);
       err.code = 'UNKNOWN_TOOL';

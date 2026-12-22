@@ -87,6 +87,7 @@ test('MCP stdio end-to-end: initialize (2024-11-05 & 2025-03-26), tools/list, an
   const keptEvidenceDir = path.join(workDir, 'kept-evidence');
 
   const child = spawn(process.execPath, [BIN_PATH], {
+    cwd: workDir,
     stdio: ['pipe', 'pipe', 'pipe'],
     env: {
       ...process.env,
