@@ -19,6 +19,7 @@ import {
   callVisionProvider,
   detectAvailableProviders,
   normalizeModelForProvider,
+  normalizeProviderName,
   resolveAuditTargets,
 } from '../src/providers.mjs';
 import {
@@ -26,15 +27,22 @@ import {
   BRANDON_RULES_TEMPLATE,
   discoverBrandRules,
   initRules,
+  normalizeInitMode,
   truncateRulesSmart,
 } from '../src/rules.mjs';
 import { formatNavigationError } from '../src/runner.mjs';
 import { formatScanSummary, generateScannedDesignMd, scanRepoDesignTokens } from '../src/scanner.mjs';
+import { handleJsonRpcMessage } from '../src/mcp-server.mjs';
+import { MCP_TOOLS } from '../src/tools.mjs';
+import { renderCallout, stripAnsi, visibleLength, wrapLines } from '../src/ui.mjs';
 import {
+  GATE_IMPACT_MAP,
   aggregateEnsembleEvaluations,
   buildAuditVerdict,
   buildBlockers,
   buildCheckedGates,
+  buildLiabilitySummary,
+  getGateImpact,
   mapAuditGates,
   normalizeGateMode,
 } from '../src/verdict.mjs';
@@ -1222,6 +1230,349 @@ test('v0.4.3 scanner & layered DESIGN.md + brandon.md contract work cleanly with
     fs.rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('v0.4.6 provider=auto and BRANDON_PROVIDER=auto resolve cleanly through auto-detection', () => {
+  assert.equal(normalizeProviderName('auto'), null);
+  assert.equal(normalizeProviderName('  AUTO  '), null);
+  assert.throws(() => normalizeProviderName('bogus'), /Unknown provider/);
+
+  const anthropicOnly = { ANTHROPIC_API_KEY: 'sk-ant-test' };
+  const openaiOnly = { OPENAI_API_KEY: 'sk-openai-test' };
+  const multiDirectEnv = {
+    ANTHROPIC_API_KEY: 'sk-ant-test',
+    OPENAI_API_KEY: 'sk-openai-test',
+    GEMINI_API_KEY: 'AIza-test',
+  };
+
+  assert.deepEqual(resolveAuditTargets({ provider: 'auto', env: anthropicOnly }), [
+    { provider: 'anthropic', model: 'claude-sonnet-5-5' },
+  ]);
+  assert.deepEqual(
+    resolveAuditTargets({ env: { ...openaiOnly, BRANDON_PROVIDER: 'auto' } }),
+    [{ provider: 'openai', model: 'gpt-6.2-sol' }]
+  );
+  // Explicit provider='auto' overrides BRANDON_PROVIDER env pinning
+  assert.deepEqual(
+    resolveAuditTargets({
+      provider: 'auto',
+      env: { ...multiDirectEnv, BRANDON_PROVIDER: 'openai' },
+    }),
+    [{ provider: 'anthropic', model: 'claude-sonnet-5-5' }]
+  );
+  // Works with --ensemble and --dry-run
+  assert.deepEqual(
+    resolveAuditTargets({ provider: 'auto', ensemble: true, env: multiDirectEnv }),
+    [
+      { provider: 'anthropic', model: 'claude-sonnet-5-5' },
+      { provider: 'gemini', model: 'gemini-4-neon' },
+      { provider: 'openai', model: 'gpt-6.2-sol' },
+    ]
+  );
+  assert.deepEqual(resolveAuditTargets({ provider: 'auto', dryRun: true, env: {} }), [
+    { provider: 'openrouter', model: 'anthropic/claude-sonnet-5.5' },
+  ]);
+});
+
+test('v0.4.6 initRules mode validation and MCP brandon_init_rules mode schema', async () => {
+  assert.equal(normalizeInitMode(undefined), 'auto');
+  assert.equal(normalizeInitMode('policy'), 'policy');
+  assert.equal(normalizeInitMode(' FULL '), 'full');
+  assert.throws(() => normalizeInitMode('bogus'), /Unsupported init mode/i);
+
+  const initTool = MCP_TOOLS.find((t) => t.name === 'brandon_init_rules');
+  assert.ok(initTool, 'brandon_init_rules must exist in MCP_TOOLS');
+  assert.deepEqual(initTool.inputSchema.properties.mode.enum, ['auto', 'policy', 'full']);
+  assert.equal(initTool.inputSchema.additionalProperties, false);
+
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'brandon-init-mode-'));
+  try {
+    // Explicit mode=policy without DESIGN.md writes compact policy template
+    const policyRes = initRules({ dir: workDir, mode: 'policy' });
+    assert.equal(policyRes.mode, 'policy');
+    assert.equal(fs.readFileSync(path.join(workDir, 'brandon.md'), 'utf8'), BRANDON_POLICY_TEMPLATE);
+
+    // Explicit mode=full WITH DESIGN.md present still writes full standalone contract
+    fs.writeFileSync(path.join(workDir, 'DESIGN.md'), '# Existing Design System\n', 'utf8');
+    const fullRes = initRules({ dir: workDir, mode: 'full', overwrite: true });
+    assert.equal(fullRes.mode, 'full');
+    assert.equal(fs.readFileSync(path.join(workDir, 'brandon.md'), 'utf8'), BRANDON_RULES_TEMPLATE);
+
+    // Invalid mode throws cleanly
+    assert.throws(
+      () => initRules({ dir: workDir, mode: 'invalid', overwrite: true }),
+      /Unsupported init mode/i
+    );
+
+    // MCP tools/call passes mode cleanly and rejects invalid mode
+    const mcpPolicy = await handleJsonRpcMessage(
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'brandon_init_rules',
+          arguments: { dir: workDir, mode: 'policy', overwrite: true },
+        },
+      },
+      { workspaceRoot: workDir }
+    );
+    assert.equal(mcpPolicy.result.isError, false);
+    assert.equal(JSON.parse(mcpPolicy.result.content[0].text).mode, 'policy');
+
+    const mcpBadMode = await handleJsonRpcMessage(
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'brandon_init_rules',
+          arguments: { dir: workDir, mode: 'bogus', overwrite: true },
+        },
+      },
+      { workspaceRoot: workDir }
+    );
+    assert.equal(mcpBadMode.result.isError, true);
+    assert.match(mcpBadMode.result.content[0].text, /Unsupported init mode/i);
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.4.6 deterministic brand rules catch banned fonts, backdrop-filter/glass, and pill badges without false positives', () => {
+  const auditSource = fs.readFileSync(AUDIT_SCRIPT_PATH, 'utf8');
+  assert.match(auditSource, /\bbackdropBlurCount\b/);
+  assert.match(auditSource, /\bpillBadgeCount\b/);
+  assert.match(auditSource, /used:\s*\[\.\.\.usedFontSet\]/);
+
+  const rulesContent = [
+    '# Brand Contract',
+    '## Typography',
+    '- **MUST:** Use Geist font — NEVER use Inter or Roboto.',
+    '- **Do not:** Use Poppins font on cards.',
+    '## Surfaces & Chrome',
+    '- **NEVER:** Use glassmorphism or backdrop-filter blur on panels.',
+    '- **NEVER:** Use generic pill badges or eyebrow pills.',
+    '- **NEVER:** Add heavy blurred drop shadows to flat editorial cards.',
+    '- **AVOID:** Decorative eyebrow pills in minor callouts.',
+    '## Intentional Exceptions',
+    '- ALLOW: NEVER replace Inter in archived legacy embeds.',
+    '- EXCEPTION: Frosted glass backdrop-filter allowed in modal preview.',
+  ].join('\n');
+  const brandRules = { active: true, filename: 'brandon.md', content: rulesContent };
+
+  // Clean page with approved font and zero violations
+  const clean = checkDeterministicBrandRules(
+    brandRules,
+    {
+      loadedFonts: ['Geist'],
+      fingerprint: {
+        fonts: { h1: 'Geist', body: 'Geist', loaded: ['Geist'], used: ['Geist'] },
+        palette: ['#FFFFFF', '#111111'],
+        heavyShadowCount: 0,
+        gradientTextCount: 0,
+        backdropBlurCount: 0,
+        pillBadgeCount: 0,
+      },
+      gates: [],
+    },
+    'w1440-top.jpg'
+  );
+  assert.deepEqual(clean, []);
+
+  // Violating page: Inter Variable + Poppins used, backdropBlurCount=2, pillBadgeCount=3
+  const dirty = checkDeterministicBrandRules(
+    brandRules,
+    {
+      loadedFonts: ['Inter Variable'],
+      fingerprint: {
+        fonts: { h1: 'Inter Variable', body: 'Geist', loaded: ['Inter Variable'], used: ['Inter Variable', 'Poppins'] },
+        palette: ['#FFFFFF', '#111111'],
+        heavyShadowCount: 0,
+        gradientTextCount: 0,
+        backdropBlurCount: 2,
+        pillBadgeCount: 3,
+      },
+      gates: [],
+    },
+    'w1440-top.jpg'
+  );
+  assert.equal(dirty.length, 4, `Expected 4 violations (2 fonts, glass, pill), got: ${JSON.stringify(dirty)}`);
+  assert.ok(dirty.some((v) => /Inter Variable/.test(v.observation)));
+  assert.ok(dirty.some((v) => /Poppins/.test(v.observation)));
+  assert.ok(dirty.some((v) => /backdrop-filter blur/i.test(v.observation)));
+  assert.ok(dirty.some((v) => /pill badge/i.test(v.observation)));
+
+  // Regression guard: "blurred drop shadows" must NEVER falsely trigger backdrop-filter blur rule
+  const shadowOnlyRules = {
+    active: true,
+    filename: 'brandon.md',
+    content: '## Components\n- NEVER: Add heavy blurred drop shadows to flat editorial cards.\n',
+  };
+  const noGlassFalsePositive = checkDeterministicBrandRules(
+    shadowOnlyRules,
+    {
+      fingerprint: { heavyShadowCount: 0, backdropBlurCount: 4, pillBadgeCount: 0, palette: [] },
+      gates: [],
+    },
+    'w1440-top.jpg'
+  );
+  assert.deepEqual(noGlassFalsePositive, []);
+
+  // Regression guard: backticked banned font matches outside Typography; generic font stopwords do not false-positive
+  const backtickRules = {
+    active: true,
+    filename: 'brandon.md',
+    content: [
+      '## Rules',
+      '- **NEVER:** Use `Comic Sans MS` anywhere.',
+      '- **NEVER:** Use mono compliance strips under CTAs.',
+    ].join('\n'),
+  };
+  const fontEdge = checkDeterministicBrandRules(
+    backtickRules,
+    {
+      loadedFonts: ['Comic Sans MS', 'Mono'],
+      fingerprint: { fonts: { h1: 'Comic Sans MS', body: 'Mono', loaded: ['Comic Sans MS', 'Mono'], used: [] }, palette: [] },
+      gates: [],
+    },
+    'w1440-top.jpg'
+  );
+  assert.equal(fontEdge.length, 1);
+  assert.match(fontEdge[0].observation, /Comic Sans MS/);
+
+  // Regression guard: soft AVOID pill rule does not trigger deterministic critical violation
+  const avoidOnly = {
+    active: true,
+    filename: 'brandon.md',
+    content: '## Chrome\n- AVOID: Generic pill badges.\n- NEVER: Use pill buttons.\n',
+  };
+  const noPillFalsePositive = checkDeterministicBrandRules(
+    avoidOnly,
+    {
+      fingerprint: { pillBadgeCount: 2, palette: [] },
+      gates: [],
+    },
+    'w1440-top.jpg'
+  );
+  assert.deepEqual(noPillFalsePositive, []);
+});
+
+test('v0.4.6 wrapLines measures visible ANSI width and preserves active SGR styles across line wraps', () => {
+  const cobalt = '\x1b[38;2;31;79;255m';
+  const dim = '\x1b[2m';
+  const reset = '\x1b[0m';
+
+  assert.equal(stripAnsi(`${cobalt}Fix →${reset} hello`), 'Fix → hello');
+  assert.equal(visibleLength(`${cobalt}Fix →${reset} hello`), 11);
+
+  // Colored prefix + short text (53 visible cols) must fit on a single 60-col content line (indent 7, width 68)
+  const coloredFix = `${cobalt}Fix →${reset} Remove horizontal overflow on 390px viewport cards.`;
+  assert.equal(visibleLength(coloredFix), 57);
+  const singleLine = wrapLines(coloredFix, { width: 68, indent: '       ' });
+  assert.equal(
+    singleLine.length,
+    1,
+    `ANSI escape codes must not cause premature wrapping: ${JSON.stringify(singleLine)}`
+  );
+  assert.equal(stripAnsi(singleLine[0]), '       Fix → Remove horizontal overflow on 390px viewport cards.');
+
+  // Multi-line dim span closes SGR on wrapped line 1 and re-opens on line 2
+  const longDim = `${dim}Existing file is not strict JSON; add the brandon MCP server entry manually to preserve comments.${reset}`;
+  const multi = wrapLines(longDim, { width: 52, indent: '      ' });
+  assert.ok(multi.length >= 2, 'Expected long dim string to wrap');
+  for (const line of multi) {
+    assert.ok(visibleLength(line) <= 52, `Line exceeded width 52: ${visibleLength(line)} (${stripAnsi(line)})`);
+  }
+  assert.ok(multi[0].endsWith(reset), 'First wrapped line with active style must close with reset');
+  assert.ok(multi[1].startsWith(`      ${dim}`), 'Continuation line must re-open active style after indent');
+
+  // Plain text emits zero ANSI escape codes
+  const plain = wrapLines('Plain text wrapping stays completely free of escape sequences across multiple lines.', {
+    width: 44,
+    indent: '  ',
+  });
+  assert.ok(plain.length >= 2);
+  for (const line of plain) {
+    assert.equal(line.includes('\x1b['), false);
+    assert.ok(visibleLength(line) <= 44);
+  }
+
+  // renderCallout preserves visible width when body contains ANSI escapes
+  const callout = renderCallout('Notice', `${dim}Keep your brand rules concise and verifiable across viewports.${reset}`, {
+    width: 46,
+    palette: {
+      cobalt: cobalt,
+      cobaltSoft: cobalt,
+      green: '',
+      red: '',
+      yellow: '',
+      bold: '\x1b[1m',
+      dim,
+      reset,
+    },
+  });
+  assert.ok(callout.length >= 2);
+  assert.ok(callout[1].includes(dim));
+});
+
+test('v0.4.6 aggressive compliance & status impact framing attaches impact_tag and liability_summary without altering PASS gates', () => {
+  assert.equal(getGateImpact('hscroll').tag, '[BROKEN CASH REGISTER]');
+  assert.equal(getGateImpact('contrast').tag, '[EAA / WCAG 2.1 AA LIABILITY]');
+  assert.equal(getGateImpact('consent').tag, '[GDPR / TDDDG PRE-CONSENT LEAK]');
+  assert.equal(getGateImpact('imprint').tag, '[EU LEGAL EXPOSURE]');
+  assert.equal(getGateImpact('unfinished').tag, '[CREDIBILITY KILLER]');
+  assert.ok(Object.keys(GATE_IMPACT_MAP).length >= 20, 'all standard launch gates must have impact framing');
+
+  const mapped = mapAuditGates({
+    gates: [
+      { id: 'hscroll', scope: 'page', message: '[390px] content is 48px wider than the viewport' },
+      { id: 'contrast', scope: 'page', message: '[1440px] 2 text elements below WCAG AA' },
+      { id: 'consent', scope: 'site', message: 'third-party requests before any interaction: analytics.js' },
+    ],
+  });
+  assert.equal(mapped[0].impact_tag, '[BROKEN CASH REGISTER]');
+  assert.equal(mapped[0].liability_category, 'revenue');
+  assert.equal(mapped[1].impact_tag, '[EAA / WCAG 2.1 AA LIABILITY]');
+  assert.equal(mapped[1].liability_category, 'eaa_wcag');
+  assert.equal(mapped[2].impact_tag, '[GDPR / TDDDG PRE-CONSENT LEAK]');
+  assert.equal(mapped[2].liability_category, 'gdpr_tdddg');
+
+  // Checked gates: failing gates carry impact_tag; passing gates stay clean & untagged
+  const checked = buildCheckedGates({
+    widths: [{ viewportWidth: 1440, contrastChecked: 12 }],
+    gates: [{ id: 'hscroll', scope: 'page', message: '[390px] overflow 48px' }],
+  });
+  const hscrollCheck = checked.gates_checked.find((c) => c.id === 'hscroll');
+  const contrastCheck = checked.gates_checked.find((c) => c.id === 'contrast');
+  assert.equal(hscrollCheck.status, 'fail');
+  assert.equal(hscrollCheck.impact_tag, '[BROKEN CASH REGISTER]');
+  assert.equal(contrastCheck.status, 'pass');
+  assert.equal(contrastCheck.impact_tag, undefined);
+
+  // Blockers tag gates, brand drift, and AI-slop visual defects accurately
+  const blockers = buildBlockers({
+    gatesFailed: mapped,
+    brandViolations: [
+      { severity: 'critical', rule: 'NEVER neon glow', screen: 'w1440-top.jpg', observation: 'Neon glow', fix: 'Flatten surface' },
+    ],
+    visualDefects: [
+      { rank: 1, severity: 'major', pillar: 'design', screen: 'w1440-top.jpg', defect: 'Generic AI-slop SaaS template cards', fix: 'Author distinctive layout' },
+    ],
+    maxBlockers: 5,
+  });
+  assert.equal(blockers[3].impact_tag, '[BRAND DRIFT / STATUS PENALTY]');
+  assert.equal(blockers[4].impact_tag, '[AI-SLOP / STATUS PENALTY]');
+
+  const summary = buildLiabilitySummary({ gatesFailed: mapped, blockers });
+  assert.equal(summary.has_revenue_risk, true);
+  assert.equal(summary.has_eaa_wcag_risk, true);
+  assert.equal(summary.has_gdpr_risk, true);
+  assert.equal(summary.categories.revenue, 1);
+  assert.equal(summary.categories.eaa_wcag, 1);
+  assert.equal(summary.categories.gdpr_tdddg, 1);
+});
+
+
 
 
 

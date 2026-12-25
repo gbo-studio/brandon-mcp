@@ -6,7 +6,7 @@ Thank you for helping make coding-agent web output better.
 
 1. **Zero runtime dependencies:** `getbrandon` ships with zero npm runtime dependencies (`Node >= 22` built-ins + local Chrome/Chromium via CDP). Please keep `dependencies` empty in `package.json`.
 2. **Evidence over noise:** Every new gate or heuristic must produce a concrete, code-actionable fix and avoid false positives on intentional design craft.
-3. **Never leak local paths or secrets:** All JSON outputs must keep paths relative/redacted and never log `OPENROUTER_API_KEY`.
+3. **Never leak local paths or secrets:** All JSON outputs must keep paths relative/redacted and never log BYOK API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `OPENROUTER_API_KEY`) or saved credentials.
 
 ## Local Development
 

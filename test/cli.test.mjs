@@ -404,3 +404,76 @@ test('v0.4.3 CLI auth, install --scan/--dry-run Cobalt UX, and honest dry-run/no
   }
 });
 
+test('v0.4.6 CLI supports init --mode=auto|policy|full and --provider=auto / BRANDON_PROVIDER=auto', async () => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'brandon-cli-046-'));
+  const noKeysEnv = {
+    ...process.env,
+    BRANDON_NO_CREDENTIALS: '1',
+    OPENROUTER_API_KEY: '',
+    ANTHROPIC_API_KEY: '',
+    OPENAI_API_KEY: '',
+    GEMINI_API_KEY: '',
+    GOOGLE_API_KEY: '',
+    BRANDON_PROVIDER: '',
+  };
+
+  try {
+    // 1. --help documents --mode=auto|policy|full
+    const helpRes = await runBin(['--help'], { env: noKeysEnv });
+    assert.equal(helpRes.code, 0);
+    assert.match(helpRes.stdout, /--mode=auto\|policy\|full/);
+
+    // 2. init --mode=policy without DESIGN.md creates compact policy layer
+    const initPolicy = await runBin(['init', `--dir=${workDir}`, '--mode=policy', '--json'], {
+      env: noKeysEnv,
+    });
+    assert.equal(initPolicy.code, 0, initPolicy.stderr);
+    const policyJson = JSON.parse(initPolicy.stdout);
+    assert.equal(policyJson.mode, 'policy');
+    assert.match(fs.readFileSync(path.join(workDir, 'brandon.md'), 'utf8'), /Brandon Policy & Exceptions/);
+
+    // 3. init --mode=full WITH DESIGN.md present creates full standalone contract
+    fs.writeFileSync(path.join(workDir, 'DESIGN.md'), '# Design System\n', 'utf8');
+    const initFull = await runBin(
+      ['init', `--dir=${workDir}`, '--mode=full', '--overwrite', '--json'],
+      { env: noKeysEnv }
+    );
+    assert.equal(initFull.code, 0, initFull.stderr);
+    const fullJson = JSON.parse(initFull.stdout);
+    assert.equal(fullJson.mode, 'full');
+    assert.match(fs.readFileSync(path.join(workDir, 'brandon.md'), 'utf8'), /Brandon Design & Brand Rules/);
+
+    // 4. init --mode=auto WITH DESIGN.md present switches back to compact policy layer
+    const initAuto = await runBin(
+      ['init', `--dir=${workDir}`, '--mode=auto', '--overwrite', '--json'],
+      { env: noKeysEnv }
+    );
+    assert.equal(initAuto.code, 0, initAuto.stderr);
+    assert.equal(JSON.parse(initAuto.stdout).mode, 'policy');
+
+    // 5. init --mode=bogus exits 2 with actionable error
+    const initBad = await runBin(['init', `--dir=${workDir}`, '--mode=bogus', '--overwrite'], {
+      env: noKeysEnv,
+    });
+    assert.equal(initBad.code, 2);
+    assert.match(initBad.stderr, /Unsupported init mode/i);
+
+    // 6. audit --provider=auto and BRANDON_PROVIDER=auto fail on missing key, NOT "Unknown provider"
+    const auditAutoFlag = await runBin(['audit', 'http://127.0.0.1:1', '--provider=auto'], {
+      env: noKeysEnv,
+    });
+    assert.equal(auditAutoFlag.code, 2);
+    assert.doesNotMatch(auditAutoFlag.stderr, /Unknown provider/i);
+    assert.match(auditAutoFlag.stderr, /No vision API key found/i);
+
+    const auditAutoEnv = await runBin(['audit', 'http://127.0.0.1:1'], {
+      env: { ...noKeysEnv, BRANDON_PROVIDER: 'auto' },
+    });
+    assert.equal(auditAutoEnv.code, 2);
+    assert.doesNotMatch(auditAutoEnv.stderr, /Unknown provider/i);
+    assert.match(auditAutoEnv.stderr, /No vision API key found/i);
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+

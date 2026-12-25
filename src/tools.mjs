@@ -41,6 +41,7 @@ import {
   buildAuditVerdict,
   buildBlockers,
   buildCheckedGates,
+  buildLiabilitySummary,
   mapAuditGates,
   normalizeGateMode,
 } from './verdict.mjs';
@@ -52,7 +53,7 @@ export const MCP_TOOLS = [
   {
     name: 'brandon_gates',
     description:
-      'Run fast, deterministic browser Launch Gates via headless Chrome with ZERO API key required, plus deterministic brand-contract checks when brandon.md or DESIGN.md is present. Checks horizontal overflow, uncaught JS exceptions, WCAG AA contrast, broken images, missing alt, unloaded webfonts, joined screen-reader words, reduced-motion and no-JS visibility, unfinished copy (Lorem ipsum, TODO, href="#"), and explicit NEVER hex/shadow/gradient rules. Works on http://localhost:* and https://*.',
+      'Run fast, deterministic browser Launch Gates via headless Chrome with ZERO API key required, plus deterministic brand-contract checks when brandon.md or DESIGN.md is present. Checks horizontal overflow, uncaught JS exceptions, WCAG AA contrast, broken images, missing alt, unloaded webfonts, joined screen-reader words, reduced-motion and no-JS visibility, unfinished copy (Lorem ipsum, TODO, href="#"), and explicit NEVER font/hex/shadow/glass/pill/gradient rules. Works on http://localhost:* and https://*.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -63,7 +64,7 @@ export const MCP_TOOLS = [
         rules_path: {
           type: 'string',
           description:
-            'Optional explicit path to a brandon.md or DESIGN.md file for deterministic NEVER hex/shadow/gradient checks. When omitted, auto-discovers ./brandon.md, ./.brandon/rules.md, or ./DESIGN.md relative to cwd.',
+            'Optional explicit path to a brandon.md or DESIGN.md file for deterministic NEVER font/hex/shadow/glass/pill/gradient checks. When omitted, auto-discovers ./brandon.md, ./.brandon/rules.md, or ./DESIGN.md relative to cwd.',
         },
         cwd: {
           type: 'string',
@@ -246,6 +247,12 @@ export const MCP_TOOLS = [
           type: 'string',
           description: 'Target directory where brandon.md will be created (defaults to cwd).',
         },
+        mode: {
+          type: 'string',
+          enum: ['auto', 'policy', 'full'],
+          description:
+            'Template mode: "auto" (default — compact policy layer if DESIGN.md exists, full contract otherwise), "policy" (compact policy & exceptions layer), or "full" (standalone design & QA contract).',
+        },
         overwrite: {
           type: 'boolean',
           description: 'Allow replacing an existing brandon.md (default: false).',
@@ -324,7 +331,7 @@ export async function runInitRules(args = {}, ctx = {}) {
     dir: targetDir,
     overwrite: Boolean(args.overwrite),
     cwd: workspaceRoot || process.cwd(),
-    mode: args.mode || 'auto',
+    mode: args.mode,
     workspaceRoot,
   });
 }
@@ -423,6 +430,7 @@ export async function runGates(args = {}, ctx = {}) {
     brand_violations: brandViolations,
     rules_applied: formatRulesAppliedMeta(brandRules, cwd),
     blockers,
+    liability_summary: buildLiabilitySummary({ gatesFailed, blockers }),
     anti_slop_2026: report.fingerprint?.antiSlop2026 ?? null,
     defects_count: Array.isArray(report.defects) ? report.defects.length : 0,
     defects_sample: (report.defects || []).slice(0, 12),

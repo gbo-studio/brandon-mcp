@@ -1240,15 +1240,95 @@ async function runBrandonPageAudit(mode, H) {
 
   let gradientTextCount = 0;
   let heavyShadowCount = 0;
+  let backdropBlurCount = 0;
+  let pillBadgeCount = 0;
   let pointerOnlyElements = 0;
   const radiusHist = new Map();
   const bgMedia = [];
+  const countedPillEls = new Set();
+  const usedFontSet = new Set();
+  const genericFontKeywords = new Set([
+    'sans-serif', 'serif', 'monospace', 'cursive', 'fantasy', 'system-ui',
+    'ui-sans-serif', 'ui-serif', 'ui-monospace', '-apple-system', 'blinkmacsystemfont',
+    'emoji', 'math', 'fangsong', 'inherit', 'initial', 'unset',
+  ]);
+  const recordUsedFont = (fontFamilyStr) => {
+    if (usedFontSet.size >= 12 || !fontFamilyStr) return;
+    const first = String(fontFamilyStr).split(',')[0].trim().replace(/^['"]|['"]$/g, '');
+    if (!first || genericFontKeywords.has(first.toLowerCase())) return;
+    usedFontSet.add(first);
+  };
+  const parseRadiusPx = (raw, refPx) => {
+    if (!raw) return 0;
+    const v = parseFloat(raw) || 0;
+    return raw.trim().endsWith('%') ? (v / 100) * refPx : v;
+  };
+  if (document.body) recordUsedFont(getComputedStyle(document.body).fontFamily);
   for (const el of document.querySelectorAll('body *')) {
     const cs = getComputedStyle(el);
     if (cs.display === 'none') continue;
     if ((cs.webkitBackgroundClip === 'text' || cs.backgroundClip === 'text') && H.parseCssColor(cs.color)[3] < 0.05) gradientTextCount++;
     if (hasHeavyBoxShadow(cs.boxShadow)) heavyShadowCount++;
     const r = el.getBoundingClientRect();
+    const bf = cs.backdropFilter || cs.webkitBackdropFilter || '';
+    if (bf && bf !== 'none' && r.width >= 24 && r.height >= 16) {
+      const blurMatch = bf.match(/\bblur\(\s*([\d.]+)/i);
+      if (blurMatch && parseFloat(blurMatch[1]) > 0 && H.perceivable(el)) {
+        backdropBlurCount++;
+      }
+    }
+    if (
+      r.width >= 20 &&
+      r.width <= 320 &&
+      r.height >= 14 &&
+      r.height <= 44 &&
+      !el.matches('a[href], button, input, select, textarea, [role="button"], [role="link"], [role="tab"]') &&
+      !el.closest('a[href], button, [role="button"], [role="link"], [role="tab"]') &&
+      H.perceivable(el) &&
+      !H.isSrOnlyOrVisuallyHidden(el)
+    ) {
+      let hasCountedAncestor = false;
+      for (let p = el.parentElement; p && p !== document.body; p = p.parentElement) {
+        if (countedPillEls.has(p)) {
+          hasCountedAncestor = true;
+          break;
+        }
+      }
+      if (!hasCountedAncestor) {
+        const pillText = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+        const hasBlockChild = Boolean(el.querySelector('h1, h2, h3, h4, h5, h6, p, ul, ol, table, form'));
+        if (pillText.length >= 1 && pillText.length <= 48 && !hasBlockChild) {
+          const hasSurface =
+            H.parseCssColor(cs.backgroundColor)[3] >= 0.06 ||
+            parseFloat(cs.borderTopWidth) > 0;
+          if (hasSurface) {
+            const cls = typeof el.className === 'string' ? el.className : '';
+            const refDim = Math.min(r.width, r.height);
+            const minRadius = Math.min(
+              parseRadiusPx(cs.borderTopLeftRadius, refDim),
+              parseRadiusPx(cs.borderTopRightRadius, refDim),
+              parseRadiusPx(cs.borderBottomLeftRadius, refDim),
+              parseRadiusPx(cs.borderBottomRightRadius, refDim)
+            );
+            const isPillShape = minRadius >= Math.max(10, r.height / 2 - 1) && r.width > r.height * 1.15;
+            const isNamedBadge =
+              /(?:^|[-_\s])(badge|pill|chip)(?:$|[-_\s])/i.test(cls) &&
+              minRadius >= 8;
+            if (isPillShape || isNamedBadge) {
+              countedPillEls.add(el);
+              pillBadgeCount++;
+            }
+          }
+        }
+      }
+    }
+    if (
+      usedFontSet.size < 12 &&
+      H.perceivable(el) &&
+      [...el.childNodes].some((n) => n.nodeType === 3 && n.nodeValue && n.nodeValue.trim().length > 0)
+    ) {
+      recordUsedFont(cs.fontFamily);
+    }
     if (cs.backgroundImage && cs.backgroundImage !== 'none' && r.width >= 32 && r.height >= 32) {
       bgMedia.push({ el, left: r.left + scrollX, top: r.top + scrollY, right: r.right + scrollX, bottom: r.bottom + scrollY });
     }
@@ -2483,7 +2563,12 @@ async function runBrandonPageAudit(mode, H) {
   // ---- Fingerprint (for the critic's sameness check)
   const radius = [...radiusHist.entries()].sort((a, b) => b[1] - a[1])[0];
   const fingerprint = {
-    fonts: { h1: firstFamily(h1), body: firstFamily(document.body), loaded: loadedFonts },
+    fonts: {
+      h1: firstFamily(h1),
+      body: firstFamily(document.body),
+      loaded: loadedFonts,
+      used: [...usedFontSet],
+    },
     workhorseOnly,
     palette: [...palette.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6).map(([hex]) => hex),
     h1Px: h1 ? Math.round(parseFloat(getComputedStyle(h1).fontSize)) : 0,
@@ -2494,6 +2579,8 @@ async function runBrandonPageAudit(mode, H) {
     cornerRadius: radius ? radius[0] : '0px',
     heavyShadowCount,
     gradientTextCount,
+    backdropBlurCount,
+    pillBadgeCount,
     antiSlop2026,
   };
 
@@ -3216,52 +3303,52 @@ function collectDefects(widths, reducedMotion, noJs) {
     if (as2026.heroFontSizeCount > 5) {
       add(
         'Design',
-        `[${desktop.viewportWidth}px] ${as2026.heroFontSizeCount} distinct font sizes above the fold (${as2026.heroFontSizes.join(', ')}px) — keep hero type scale to 3-4 roles (max 5)`
+        `[${desktop.viewportWidth}px] [STATUS PENALTY] ${as2026.heroFontSizeCount} distinct font sizes above the fold (${as2026.heroFontSizes.join(', ')}px) — keep hero type scale to 3-4 roles (max 5)`
       );
     }
     if (as2026.h1LinesDesktop >= 4) {
       add(
         'Design',
-        `[${desktop.viewportWidth}px] Hero <h1> wraps to ${as2026.h1LinesDesktop} lines — keep hero headlines to 1-2 lines (max 3)`
+        `[${desktop.viewportWidth}px] [STATUS PENALTY] Hero <h1> wraps to ${as2026.h1LinesDesktop} lines — keep hero headlines to 1-2 lines (max 3)`
       );
     }
     if (as2026.fakeSvgMockups?.count > 0) {
       add(
         'Design',
-        `[${desktop.viewportWidth}px] Hand-drawn inline SVG UI mockup detected (${as2026.fakeSvgMockups.count}) — never fabricate product screenshots in SVG`
+        `[${desktop.viewportWidth}px] [AI-SLOP SIGNAL] Hand-drawn inline SVG UI mockup detected (${as2026.fakeSvgMockups.count}) — never fabricate product screenshots in SVG`
       );
     }
     for (const band of (as2026.overloadedBands || []).filter((b) => b.bandIndex > 0)) {
       add(
         'Design',
-        `[${desktop.viewportWidth}px] Below-the-fold viewport band y=${band.yStart}-${band.yEnd}px uses ${band.count} distinct font sizes (${band.sizes.join(', ')}px) — keep each viewport band to 3-4 type roles (max 5)`
+        `[${desktop.viewportWidth}px] [STATUS PENALTY] Below-the-fold viewport band y=${band.yStart}-${band.yEnd}px uses ${band.count} distinct font sizes (${band.sizes.join(', ')}px) — keep each viewport band to 3-4 type roles (max 5)`
       );
     }
     if ((as2026.microTypeSteps?.count || 0) >= 2) {
       const pairSummary = (as2026.microTypeSteps.pairs || []).map((p) => `${p.prev}/${p.next}px`).join(', ');
       add(
         'Design',
-        `[${desktop.viewportWidth}px] ${as2026.microTypeSteps.count} near-duplicate micro type steps detected (${pairSummary}) — consolidate sizes separated by 1-2.5px (<1.12x ratio) into clear scale roles`
+        `[${desktop.viewportWidth}px] [AI-SLOP SIGNAL] ${as2026.microTypeSteps.count} near-duplicate micro type steps detected (${pairSummary}) — consolidate sizes separated by 1-2.5px (<1.12x ratio) into clear scale roles`
       );
     }
     if ((as2026.repeatedSplitHeaders?.count || 0) >= 2) {
       const sampleText = (as2026.repeatedSplitHeaders.samples || []).slice(0, 2).join(' / ');
       add(
         'Design',
-        `[${desktop.viewportWidth}px] Repeated AI split section headers (${as2026.repeatedSplitHeaders.count} sections with left <h2> + top-right intro <p>${sampleText ? `: ${sampleText}` : ''}) — vary chapter rhythms instead of stamping one header template`
+        `[${desktop.viewportWidth}px] [AI-SLOP SIGNAL] Repeated AI split section headers (${as2026.repeatedSplitHeaders.count} sections with left <h2> + top-right intro <p>${sampleText ? `: ${sampleText}` : ''}) — vary chapter rhythms instead of stamping one header template`
       );
     }
     if ((as2026.ctaPrimaryColors?.count || 0) >= 3) {
       add(
         'Design',
-        `[${desktop.viewportWidth}px] ${as2026.ctaPrimaryColors.count} distinct chromatic CTA fill colors (${(as2026.ctaPrimaryColors.colors || []).join(', ')}) — commit to one primary CTA accent color sitewide`
+        `[${desktop.viewportWidth}px] [STATUS PENALTY] ${as2026.ctaPrimaryColors.count} distinct chromatic CTA fill colors (${(as2026.ctaPrimaryColors.colors || []).join(', ')}) — commit to one primary CTA accent color sitewide`
       );
     }
     if ((as2026.accentOverloadBands || []).length > 0) {
       const worst = as2026.accentOverloadBands[0];
       add(
         'Design',
-        `[${desktop.viewportWidth}px] Accent overload in viewport band y=${worst.yStart}-${worst.yEnd}px (${worst.accentRoleCount} accent roles: ${worst.accentRoles.join(', ')}; ${worst.chromaticTextColorCount} chromatic text colors) — restrain accent color to 1-2 focal roles per viewport`
+        `[${desktop.viewportWidth}px] [AI-SLOP SIGNAL] Accent overload in viewport band y=${worst.yStart}-${worst.yEnd}px (${worst.accentRoleCount} accent roles: ${worst.accentRoles.join(', ')}; ${worst.chromaticTextColorCount} chromatic text colors) — restrain accent color to 1-2 focal roles per viewport`
       );
     }
     if (
@@ -3270,7 +3357,7 @@ function collectDefects(widths, reducedMotion, noJs) {
     ) {
       add(
         'Design',
-        `[${desktop.viewportWidth}px] Decorative emojis in UI chrome (${(as2026.decorativeEmojisInUi.samples || []).join(', ')}) — replace emojis in headings, nav, and buttons with restrained typography or bespoke icons`
+        `[${desktop.viewportWidth}px] [AI-SLOP SIGNAL] Decorative emojis in UI chrome (${(as2026.decorativeEmojisInUi.samples || []).join(', ')}) — replace emojis in headings, nav, and buttons with restrained typography or bespoke icons`
       );
     }
   }

@@ -47,8 +47,11 @@ jobs:
             echo "No BYOK API key configured; skipping AI acceptance audit."
             exit 0
           fi
+          # Default --gate=ship blocks on failed gates, critical brand rules, and critical visual defects
+          # while keeping craft score & polish notes advisory. For strict award-tier score gating,
+          # switch to: --gate=award --threshold=6.46
           npx -y getbrandon audit http://localhost:4173 \
-            --threshold=6.46 \
+            --gate=ship \
             --max-blockers=5 \
             --keep-evidence=./brandon-evidence \
             --json > brandon-audit.json

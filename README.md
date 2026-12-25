@@ -7,9 +7,11 @@
 [![Glama MCP Server](https://glama.ai/mcp/servers/gbo-studio/brandon-mcp/badges/score.svg)](https://glama.ai/mcp/servers/gbo-studio/brandon-mcp)
 
 > **The design gate for coding agents.**
-> Open, free, BYOK MCP server and CLI PR gate (`Apache-2.0`, zero runtime dependencies, Node 22+). Built by [gbo-studio](https://getbrandon.io).
+> Open, free, BYOK MCP server and CLI UI linter for Claude Code, Cursor, GitHub Copilot, Codex, and GitHub Actions (`Apache-2.0`, zero runtime dependencies, Node 22+). Built by [gbo-studio](https://getbrandon.io).
 
-`getbrandon` renders your actual site in headless Chrome at desktop (`1440px`) and mobile (`390px`), runs deterministic Launch Gates, enforces your `brandon.md` or `DESIGN.md` design contract, and optionally scores the rendered pixels with a calibrated vision critic. Every run returns **at most 5 concrete, code-actionable blockers** so coding agents fix real visual defects instead of looping on linter noise.
+[Website](https://getbrandon.io) · [Docs](https://getbrandon.io/docs) · [30-Site Benchmark](https://getbrandon.io/benchmark) · [Claude Code](https://getbrandon.io/claude-code-mcp) · [Cursor](https://getbrandon.io/cursor-mcp) · [GitHub Actions](https://getbrandon.io/github-actions)
+
+`getbrandon` is a headless Chrome MCP server for UI audits, visual regression checks, and automated design gates. It renders your actual site at desktop (`1440px`) and mobile (`390px`), runs deterministic Launch Gates, enforces your `brandon.md` or `DESIGN.md` design contract, and optionally scores the rendered pixels with a calibrated vision critic. Every run returns **at most 5 concrete, code-actionable blockers** so coding agents fix real visual defects instead of looping on linter noise.
 
 ## Quick Start
 
@@ -43,11 +45,11 @@ Works on staging URLs, production domains (`https://yoursite.com`), or local dev
 ## Why Brandon?
 
 - **Tests rendered pixels, not just source code:** Static CSS linters pass broken layouts (`0` warnings) while headings collide under sticky headers or mobile overflows clip off-screen. Brandon measures real Chrome geometry plus scroll screenshots.
-- **Zero context bloat & predictable cost:** Deterministic `gates` costs `$0` and needs no API key. Full visual `audit` runs out-of-band via BYOK (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, or `OPENROUTER_API_KEY`) for `~$0.05–$0.10` per run—without burning 200k tokens inside your coding agent's conversation window.
+- **Zero context bloat & predictable cost:** Deterministic `gates` costs `$0` and needs no API key. Full visual `audit` runs out-of-band via BYOK (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, or `OPENROUTER_API_KEY`) for `~$0.05–$0.10` per run (without burning 200k tokens inside your coding agent's conversation window).
 - **No alert fatigue (`<= 5` blockers):** Every failed run prioritizes `gates -> brand rules -> visual craft` and caps output at 5 concrete fixes with explicit stop guidance (`max 2 iterations`).
 - **Respects intentional craft (`## Intentional Exceptions`):** Pair strict rules with `ALLOW:` / `EXCEPTION:` carve-outs so deliberate art direction is never penalized as generic AI slop.
 - **Drop-in `DESIGN.md` compatible:** Automatically detects `./brandon.md`, `./.brandon/rules.md`, or `./DESIGN.md` (compatible with Dembrandt, Google Stitch, Refero.design, Impeccable, or custom design systems).
-- **Zero runtime dependencies, zero repo clutter:** Pure Node 22+ built-ins. Adds one tiny MCP config entry—no 20-folder harness sprawl.
+- **Zero runtime dependencies, zero repo clutter:** Pure Node 22+ built-ins. Adds one tiny MCP config entry instead of a 20-folder harness.
 
 ## Real Proof: Before vs. After
 
@@ -62,7 +64,9 @@ See the interactive step-by-step audit loop live on [getbrandon.io](https://getb
 
 ### Blind calibration benchmark (30 live sites, 5 vision models, 298 runs)
 
-In a blind 30-site, 5-model benchmark (`298/300` runs across 15 award winners, 10 AI builds, and 5 SaaS products), the calibrated Brandon critic separated every award-vs-AI pair (`150/150`, `1.000 ROC-AUC`, Spearman `rho = 0.633`, `90.0%` vs `70.8%` unprompted human rank agreement; calibrated award cutoff `6.46`). In head-to-head builds, `$2/$10` workhorse models guided by Brandon beat raw `$8/$40` frontier flagships without a critic loop.
+In a blind 30-site, 5-model benchmark (`298/300` runs across 15 award winners, 10 AI builds, and 5 SaaS products), the calibrated Brandon critic separated every award-vs-AI pair (`150/150`, `1.000` vs `0.790` unprompted ROC-AUC), lifted Spearman rank correlation with blind human scores from `0.448` to `0.633` (Pearson `r`: `0.532` -> `0.738`), and raised cross-bucket pair agreement from `72.4%` (`199/275`) to `97.1%` (`267/275`, calibrated award cutoff `6.46`). In head-to-head builds, `$2/$10` workhorse models guided by Brandon beat raw `$8/$40` frontier flagships without a critic loop.
+
+Read the full methodology, per-model breakdown, and diagnostic check tables at [getbrandon.io/benchmark](https://getbrandon.io/benchmark).
 
 *Independent tool calibrated against public web design standards; not affiliated with or endorsed by Awwwards.*
 
@@ -70,11 +74,11 @@ In a blind 30-site, 5-model benchmark (`298/300` runs across 15 award winners, 1
 
 - **Node.js 22+** (zero runtime npm dependencies)
 - **Local Chrome or Chromium** (auto-detected on macOS, Linux, and Windows, or set `CHROME_PATH`)
-- **Optional BYOK API key** for `audit` vision scoring — set any one of `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` (or `GOOGLE_API_KEY`), or `OPENROUTER_API_KEY` (`gates`, `install`, `init`, and `audit --dry-run` need no API key)
+- **Optional BYOK API key** for `audit` vision scoring: set any one of `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` (or `GOOGLE_API_KEY`), or `OPENROUTER_API_KEY` (`gates`, `install`, `init`, and `audit --dry-run` need no API key)
 
 ## MCP Setup
 
-`getbrandon` speaks newline-delimited JSON-RPC 2.0 over stdio (protocol versions `2024-11-05` and `2025-03-26`). All logs go to `stderr` so `stdout` stays pure JSON-RPC.
+`getbrandon` speaks newline-delimited JSON-RPC 2.0 over stdio (protocol versions `2024-11-05` and `2025-03-26`). All logs go to `stderr` so `stdout` stays pure JSON-RPC. Dedicated setup guides are available for [Claude Code](https://getbrandon.io/claude-code-mcp) and [Cursor](https://getbrandon.io/cursor-mcp).
 
 ### Automatic install (recommended)
 
@@ -213,8 +217,8 @@ Checks:
 
 Full visual + design-contract acceptance audit combining:
 1. All deterministic `brandon_gates` checks (including deterministic `brandon.md`/`DESIGN.md` rule enforcement) plus desktop (`1440px`) and mobile (`390px`) deduplicated scroll filmstrips.
-2. Calibrated band-first vision scoring via BYOK — auto-detects any configured key (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY` / `GOOGLE_API_KEY`, typically `~$0.05–$0.10` per run). Pass `provider` to pin one explicitly, or `ensemble: true` to average multiple independent vision models in parallel (via OpenRouter or 2+ direct provider keys).
-3. **Block vs. Advise (`gate: "ship"` default, or `"award"`):** In default `ship` mode, `verdict` is `"FIX"` only on failed launch gates, critical brand-contract violations, or critical visual defects — while craft suggestions appear cleanly in `advisory_notes` without falsely blocking clean commercial pages. Use `gate: "award"` to also require `score >= threshold` (default `6.46`).
+2. Calibrated band-first vision scoring via BYOK. It auto-detects any configured key (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY` / `GOOGLE_API_KEY`, typically `~$0.05–$0.10` per run). Pass `provider` to pin one explicitly, or `ensemble: true` to average multiple independent vision models in parallel (via OpenRouter or 2+ direct provider keys).
+3. **Block vs. Advise (`gate: "ship"` default, or `"award"`):** In default `ship` mode, `verdict` is `"FIX"` only on failed launch gates, critical brand-contract violations, or critical visual defects. Craft suggestions appear separately in `advisory_notes` without falsely blocking clean commercial pages. Use `gate: "award"` to also require `score >= threshold` (default `6.46`).
 
 Output contract:
 - `verdict`: `"PASS"` or `"FIX"` (`gate: "ship"` blocks on gates, critical brand rules, and critical defects; `gate: "award"` also requires `score >= threshold`, default `6.46`)
@@ -229,6 +233,8 @@ Scaffolds a compact (`< 10k` chars), testable starter `brandon.md` contract in `
 
 ## CLI Reference
 
+See the full CLI, launch-gate, and troubleshooting reference at [getbrandon.io/docs](https://getbrandon.io/docs).
+
 ```bash
 # Interactive wizard or non-interactive MCP + DESIGN.md + brandon.md installer
 npx getbrandon install [--providers=claude,cursor,copilot,codex,all] [--scan] [--with-rules] [--yes] [--force] [--dry-run] [--json]
@@ -242,7 +248,7 @@ npx getbrandon gates https://yoursite.com [--widths=1440,390] [--region=eu|none]
 # Full visual + brand-rules acceptance audit (BYOK: Anthropic, OpenAI, Gemini, or OpenRouter; or add --dry-run)
 npx getbrandon audit https://yoursite.com [--gate=ship|award] [--provider=auto|anthropic|openai|gemini|openrouter] [--model=...] [--rules=./brandon.md] [--threshold=6.46] [--max-blockers=5] [--ensemble] [--keep-evidence=./evidence] [--json]
 
-# Zero-cost local dry run (real headless Chrome + simulated score — no vision API call)
+# Zero-cost local dry run (real headless Chrome + simulated score, no vision API call)
 npx getbrandon audit https://yoursite.com --dry-run --json
 
 # Scaffold brandon.md (auto-creates compact policy if DESIGN.md exists; alias: init-rules)
@@ -264,8 +270,8 @@ npx getbrandon serve
 
 Brandon uses a clean two-layer design contract so you never duplicate your design system:
 
-- **`DESIGN.md`** *(visual system)* — Your palette, typography, spacing, and visual identity. Keep your existing `DESIGN.md` (from Dembrandt, Google Stitch, Refero.design, Impeccable, or hand-written) or generate one automatically from your repo's CSS/Tailwind tokens with `npx getbrandon install --scan`.
-- **`brandon.md`** *(gate policy)* — Hard `MUST` / `NEVER` audit blockers, score threshold, and `## Intentional Exceptions` (`ALLOW:` / `EXCEPTION:`).
+- **`DESIGN.md`** *(visual system)*: Your palette, typography, spacing, and visual identity. Keep your existing `DESIGN.md` (from Dembrandt, Google Stitch, Refero.design, Impeccable, or hand-written) or generate one automatically from your repo's CSS/Tailwind tokens with `npx getbrandon install --scan`.
+- **`brandon.md`** *(gate policy)*: Hard `MUST` / `NEVER` audit blockers, score threshold, and `## Intentional Exceptions` (`ALLOW:` / `EXCEPTION:`).
 
 When both `DESIGN.md` and `brandon.md` (or `.brandon/rules.md`) exist, Brandon loads **both layers together** (`DESIGN.md` for visual truth, `brandon.md` for gate policy). Running `npx getbrandon init` in a repo that already has `DESIGN.md` automatically scaffolds a compact policy-only `brandon.md`. If only one file exists, Brandon uses it standalone.
 
@@ -287,7 +293,7 @@ Key capabilities:
 
 ## GitHub Actions PR Gate
 
-Copy [`examples/brandon-pr-gate.yml`](https://github.com/gbo-studio/brandon-mcp/blob/main/examples/brandon-pr-gate.yml) to `.github/workflows/brandon-pr-gate.yml`. Add any one BYOK key (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY`) as a repository secret if you want full vision audits in CI (omit all keys to run deterministic Launch Gates for free):
+See the full CI guide and Hosted GitHub App beta at [getbrandon.io/github-actions](https://getbrandon.io/github-actions). Copy [`examples/brandon-pr-gate.yml`](https://github.com/gbo-studio/brandon-mcp/blob/main/examples/brandon-pr-gate.yml) to `.github/workflows/brandon-pr-gate.yml`. Add any one BYOK key (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY`) as a repository secret if you want full vision audits in CI (omit all keys to run deterministic Launch Gates for free):
 
 ```yaml
 name: Brandon PR Gate
@@ -334,21 +340,28 @@ jobs:
 
 We prefer clear engineering boundaries over hype:
 
-- **~6.6–7.0/10 craft ceiling without authentic brand assets:** Brandon stops broken layouts, contrast defects, placeholder leaks, and generic AI slop—it cannot substitute for real product photography, custom illustration, or bespoke art direction. Sites relying purely on stock imagery or procedural placeholders intentionally cap below award-tier scores.
+- **~6.6–7.0/10 craft ceiling without authentic brand assets:** Brandon stops broken layouts, contrast defects, placeholder leaks, and generic AI slop. It cannot substitute for real product photography, custom illustration, or bespoke art direction. Sites relying purely on stock imagery or procedural placeholders intentionally cap below award-tier scores.
 - **Cookie walls & bot protection on live third-party sites:** Auditing unauthenticated third-party URLs behind strict EU/GDPR overlays or aggressive bot walls captures what a first-time headless browser sees. Brandon flags these explicitly via `capture_status` (`obscured` / `blocked`) and `warnings`, but cannot bypass WAFs or click through arbitrary consent flows automatically yet. For reliable gates, target your own staging, preview, or local build URLs.
 - **Signature patterns need a contract (`brandon.md` / `DESIGN.md`):** Without a brand contract, strict anti-template heuristics can occasionally flag deliberate signature UI patterns (for example, an original SaaS bento showcase or subtle ambient background typography). Adding a 3-line `## Intentional Exceptions` section resolves this cleanly.
 - **Local Chrome + BYOK key for visual scoring:** Deterministic `gates` runs offline for free with local Chrome/Chromium; full `audit` vision scoring requires one BYOK key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, or `OPENROUTER_API_KEY`, `~$0.05–$0.10` per run) and sends captured screenshots only to your selected provider.
 - **Web pages & scroll views today:** Brandon evaluates rendered web pages (`1440px` and `390px` by default) rather than native mobile apps or authenticated multi-step interactive flows.
 
-## Roadmap
+## Open-Core & Brandon Cloud
 
-Key milestones ahead (see the full [ROADMAP.md](https://github.com/gbo-studio/brandon-mcp/blob/main/ROADMAP.md) or vote on [GitHub Issues](https://github.com/gbo-studio/brandon-mcp/issues)):
+`getbrandon` (`Apache-2.0`, frozen feature-complete at `v0.4.6`) gives every developer free local CLI/MCP launch gates, single-page BYOK visual audits, and `DESIGN.md` / `brandon.md` enforcement forever.
 
-- **Two-stage critic escalation (`v0.5`):** Fast screening by default with automatic senior-model escalation for high-craft pages (`>= 7.5`).
-- **Smart consent-wall dismissal (`--dismiss-consent`):** Optional deterministic dismissal of common EU cookie overlays during live-URL audits.
-- **SARIF 2.1.0 & GitHub Actions annotations (`--sarif`, `--github`):** Native output for GitHub Code Scanning and inline PR annotations.
-- **Multi-route crawling (`--routes=/,/pricing,/docs`):** Aggregated verdicts across multiple key routes in one run.
-- **Hosted GitHub App (`v1.0` GA):** Zero-Chrome CI with automated PR filmstrip comments and design-system drift tracking over time.
+For engineering teams, SaaS founders, and EU agencies shipping production frontends every day, **Brandon Cloud** (commercial) removes local Chrome & BYOK setup and enforces automated merge protection across every PR:
+
+| Capability | Local OSS (`getbrandon`, `Apache-2.0`) | Brandon Cloud (Hosted GitHub App) |
+| --- | --- | --- |
+| 21 Chrome Launch Gates + EAA / GDPR impact tags | Free forever (local Chrome) | Automated on every PR preview URL |
+| Single-page BYOK vision critic & `brandon.md` | Free forever (bring your own API key) | Managed frontier escalation (no BYOK keys needed) |
+| Sticky GitHub PR filmstrips & Check Runs | DIY GitHub Actions YAML | 1-click GitHub App (`$99/mo` Design Partner) |
+| Multi-route crawling (`--routes`) & drift history | Single URL per invocation | Parallel multi-route verdict + commit history |
+| EAA / WCAG 2.1 AA & GDPR Pre-Consent Certificates | Local JSON/CLI verdict | Signed per-release PDF/JSON compliance report |
+| Team Taste Memory (`@brandon remember:`) & SARIF 2.1.0 | Manual `brandon.md` edits | Automated PR rule sync + GitHub Code Scanning |
+
+Apply for the **$99/mo Hosted PR Gate Design Partner Pilot** or **$499/mo Agency Brand & EAA Shield** at [getbrandon.io/github-actions](https://getbrandon.io/github-actions) (or see [ROADMAP.md](https://github.com/gbo-studio/brandon-mcp/blob/main/ROADMAP.md)).
 
 ## Credentials & Environment Variables
 

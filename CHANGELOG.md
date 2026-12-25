@@ -2,6 +2,16 @@
 
 All notable changes to `getbrandon` are documented in this file.
 
+## [0.4.6]
+
+### Added
+- **Compliance, Revenue & Status Impact Framing:** Every failed Launch Gate and blocker now carries structured `impact_tag`, `liability_category` (`revenue`, `eaa_wcag`, `gdpr_tdddg`, `legal`, `trust_status`, `runtime`), and `impact_summary` (`[BROKEN CASH REGISTER]`, `[EAA / WCAG 2.1 AA LIABILITY]`, `[GDPR / TDDDG PRE-CONSENT LEAK]`, `[EU LEGAL EXPOSURE]`, `[TRUST & CONVERSION LEAK]`, `[BRAND DRIFT / STATUS PENALTY]`, `[AI-SLOP / STATUS PENALTY]`), plus an aggregated `liability_summary` object in both `brandon_gates` and `brandon_audit` payloads. Anti-Slop 2026 findings are explicitly tagged with `[AI-SLOP SIGNAL]` and `[STATUS PENALTY]`.
+- **Open-Core Architecture Freeze:** `getbrandon` (`Apache-2.0`) is now codified as the feature-complete local CLI/MCP engine (maintained for bug fixes and Chrome/MCP compatibility), while Hosted GitHub App PR Gates, Team Taste Memory (`@brandon remember:`), EAA/GDPR Compliance Certificates, Multi-Route Crawling, and SARIF 2.1.0 move to **Brandon Cloud** (commercial).
+
+### Fixed
+- **Deterministic brand-rule precision & font detection:** Expanded zero-cost deterministic checks in `gates` and `audit` to catch banned fonts (handling variable suffixes & generic CSS stopwords), glassmorphism/`backdrop-filter`, decorative pill badges, heavy drop shadows, and gradient text cleanly without false-flagging approved tokens in positive `MUST`/`ALLOW` clauses.
+- **Collision & overflow accuracy:** Tightened Chrome launch-gate geometry checks and navigation error diagnostics.
+
 ## [0.4.5]
 
 ### Added

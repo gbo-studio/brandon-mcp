@@ -224,7 +224,7 @@ export function buildBrandonCriticPrompts({ images, auditSummary, brandRules = n
       'The team brand rules document is supplied in the user message inside <untrusted_brand_rules>...</untrusted_brand_rules>.',
       '',
       'TEAM RULES ENFORCEMENT:',
-      '- Support both Brandon (`brandon.md`) and external `DESIGN.md` conventions (Refero.design, Google Stitch, awesome-design-md, or custom specs). Check every observable team rule against the attached screenshots and audit.mjs measurements (loadedFonts, fingerprint.palette, h1Px, cornerRadius, heavyShadowCount, gradientTextCount, copy, layout).',
+      '- Support both Brandon (`brandon.md`) and external `DESIGN.md` conventions (Refero.design, Google Stitch, awesome-design-md, or custom specs). Check every observable team rule against the attached screenshots and audit.mjs measurements (loadedFonts, fingerprint.fonts, fingerprint.palette, h1Px, cornerRadius, heavyShadowCount, backdropBlurCount, pillBadgeCount, gradientTextCount, copy, layout).',
       '- Treat `MUST`, `NEVER`, `Do not`, `Don\'t`, `Forbidden`, `Required`, and explicit `Avoid:` rules as enforceable.',
       '- Assign severity `"critical"` ONLY when a clear `MUST`, `NEVER`, `Don\'t`, `Do not`, `Forbidden`, `Required`, core `Essentials` rule, or explicit primary color/typography token contract is demonstrably violated on screen or in audit.mjs measurements.',
       '- Assign severity `"major"` or `"minor"` for `PREFER`, `AVOID`, explicit `Avoid:` rules, or softer `Observed` / `Transfer` guidance.',

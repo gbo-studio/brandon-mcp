@@ -134,6 +134,7 @@ API KEYS (BYOK for audit — gates need none; stored via "npx getbrandon auth" o
 
 INIT OPTIONS (init / init-rules):
   --dir=.                    Target directory for brandon.md (default: current dir)
+  --mode=auto|policy|full    Template mode: auto (policy if DESIGN.md exists, else full), policy, or full
   --overwrite                Replace an existing brandon.md file
   --json                     Print structured JSON output
 
@@ -275,7 +276,8 @@ function formatGatesChecklist(gatesChecked, { palette } = {}) {
       if (g.status === 'pass') {
         lines.push(`    ${p.green}✓${p.reset} ${label}${p.dim}${detail}${p.reset}`);
       } else if (g.status === 'fail') {
-        lines.push(`    ${p.red}✗${p.reset} ${label}${p.red}${detail}${p.reset}`);
+        const tag = g.impact_tag ? `${p.bold}${p.red}${g.impact_tag}${p.reset} ` : '';
+        lines.push(`    ${p.red}✗${p.reset} ${label}${tag}${p.red}${detail}${p.reset}`);
       } else {
         lines.push(`    ${p.dim}– ${label}${detail}${p.reset}`);
       }
@@ -343,7 +345,7 @@ function formatGatesHuman(res, { stream = process.stdout, env = process.env } = 
       const sevColor = v.severity === 'critical' ? p.red : p.yellow;
       lines.push(
         ...wrapLines(
-          `${sevColor}[${String(v.severity || 'critical').toUpperCase()}]${p.reset} ${p.dim}(${v.screen})${p.reset} ${v.rule}: ${v.observation}`,
+          `${sevColor}[${String(v.severity || 'critical').toUpperCase()}]${p.reset} ${p.bold}${p.red}[BRAND DRIFT]${p.reset} ${p.dim}(${v.screen})${p.reset} ${v.rule}: ${v.observation}`,
           { width, indent: '    ' }
         )
       );
@@ -354,10 +356,19 @@ function formatGatesHuman(res, { stream = process.stdout, env = process.env } = 
     lines.push('', renderSectionHeading(`Blocking Issues (${res.blockers.length})`, '', { palette: p }));
     res.blockers.forEach((b, idx) => {
       const sev = `${p.red}${b.severity.toUpperCase()}${p.reset}`;
+      const impactTag = b.impact_tag ? ` ${p.bold}${p.red}${b.impact_tag}${p.reset}` : '';
       lines.push(
-        `    ${p.bold}${idx + 1}.${p.reset} [${sev}] ${p.dim}(${b.gate_id || b.source} @ ${b.screen})${p.reset}`
+        `    ${p.bold}${idx + 1}.${p.reset} [${sev}]${impactTag} ${p.dim}(${b.gate_id || b.source} @ ${b.screen})${p.reset}`
       );
       lines.push(...wrapLines(b.defect, { width, indent: '       ' }));
+      if (b.impact_summary) {
+        lines.push(
+          ...wrapLines(`${p.yellow}Risk →${p.reset} ${b.impact_summary}`, {
+            width,
+            indent: '       ',
+          })
+        );
+      }
       lines.push(
         ...wrapLines(`${p.cobalt}Fix →${p.reset} ${b.fix}`, {
           width,
@@ -473,8 +484,9 @@ function formatAuditHuman(res, { stream = process.stdout, env = process.env } = 
       renderSectionHeading(`Failed Launch Gates (${res.gates_failed.length})`, '', { palette: p })
     );
     for (const g of res.gates_failed) {
+      const impactTag = g.impact_tag ? ` ${p.bold}${p.red}${g.impact_tag}${p.reset}` : '';
       lines.push(
-        ...wrapLines(`${p.red}✗${p.reset} [${g.id}] ${p.dim}(${g.screen})${p.reset} ${g.defect}`, {
+        ...wrapLines(`${p.red}✗${p.reset} [${g.id}]${impactTag} ${p.dim}(${g.screen})${p.reset} ${g.defect}`, {
           width,
           indent: '    ',
         })
@@ -491,7 +503,7 @@ function formatAuditHuman(res, { stream = process.stdout, env = process.env } = 
       const sevColor = v.severity === 'critical' ? p.red : p.yellow;
       lines.push(
         ...wrapLines(
-          `${sevColor}[${v.severity.toUpperCase()}]${p.reset} ${p.dim}(${v.screen})${p.reset} ${v.rule}: ${v.observation}`,
+          `${sevColor}[${v.severity.toUpperCase()}]${p.reset} ${p.bold}${p.red}[BRAND DRIFT]${p.reset} ${p.dim}(${v.screen})${p.reset} ${v.rule}: ${v.observation}`,
           { width, indent: '    ' }
         )
       );
@@ -505,11 +517,20 @@ function formatAuditHuman(res, { stream = process.stdout, env = process.env } = 
     );
     res.blockers.forEach((b, idx) => {
       const sevColor = b.severity === 'critical' ? p.red : b.severity === 'major' ? p.yellow : p.dim;
+      const impactTag = b.impact_tag ? ` ${p.bold}${p.red}${b.impact_tag}${p.reset}` : '';
       lines.push(
         '',
-        `    ${p.bold}${idx + 1}.${p.reset} ${sevColor}[${b.severity.toUpperCase()} · ${b.source}]${p.reset}  ${p.dim}${b.screen}${p.reset}`
+        `    ${p.bold}${idx + 1}.${p.reset} ${sevColor}[${b.severity.toUpperCase()} · ${b.source}]${p.reset}${impactTag}  ${p.dim}${b.screen}${p.reset}`
       );
       lines.push(...wrapLines(b.defect, { width, indent: '       ' }));
+      if (b.impact_summary) {
+        lines.push(
+          ...wrapLines(`${p.yellow}Risk →${p.reset} ${b.impact_summary}`, {
+            width,
+            indent: '       ',
+          })
+        );
+      }
       lines.push(
         ...wrapLines(`${p.cobalt}Fix →${p.reset} ${b.fix}`, {
           width,
@@ -1477,7 +1498,7 @@ export async function runCli(
     if (cmd === 'init' || cmd === 'init-rules') {
       const { flags } = parseCliArgs(argv.slice(1), {
         booleanFlags: new Set(['overwrite', 'json']),
-        valueFlags: new Set(['dir']),
+        valueFlags: new Set(['dir', 'mode']),
       });
       if (flags.help) {
         stdout.write(HELP_TEXT);
@@ -1485,6 +1506,7 @@ export async function runCli(
       }
       const result = await runInitRules({
         dir: flags.dir,
+        mode: flags.mode,
         overwrite: Boolean(flags.overwrite),
       });
       if (flags.json) {

@@ -81,10 +81,11 @@ export function readEnvKey(env, varName) {
 export function normalizeProviderName(raw) {
   if (raw === undefined || raw === null || raw === '') return null;
   const key = String(raw).trim().toLowerCase();
+  if (!key || key === 'auto') return null;
   const normalized = PROVIDER_ALIASES[key];
   if (!normalized) {
     throw new Error(
-      `Unknown provider "${raw}". Supported providers: ${SUPPORTED_LLM_PROVIDERS.join(', ')}.`
+      `Unknown provider "${raw}". Supported providers: auto, ${SUPPORTED_LLM_PROVIDERS.join(', ')}.`
     );
   }
   return normalized;
@@ -168,7 +169,11 @@ export function resolveAuditTargets({
   env = process.env,
   cwd = null,
 } = {}) {
-  const explicitProvider = normalizeProviderName(provider || env?.BRANDON_PROVIDER || null);
+  const rawProvider =
+    provider !== undefined && provider !== null && String(provider).trim() !== ''
+      ? provider
+      : env?.BRANDON_PROVIDER ?? null;
+  const explicitProvider = normalizeProviderName(rawProvider);
   const requestedModel =
     (typeof model === 'string' && model.trim() ? model.trim() : null) ||
     (typeof env?.BRANDON_MODEL === 'string' && env.BRANDON_MODEL.trim() ? env.BRANDON_MODEL.trim() : null);

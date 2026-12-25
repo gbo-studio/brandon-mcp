@@ -138,31 +138,71 @@ export function renderMetaRows(rows, { palette, labelWidth = 13 } = {}) {
   });
 }
 
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
+const ANSI_SGR_RE = /\x1b\[([0-9;]*)m/g;
+
+export function stripAnsi(text) {
+  return String(text || '').replace(ANSI_ESCAPE_RE, '');
+}
+
+export function visibleLength(text) {
+  return stripAnsi(text).length;
+}
+
+function updateActiveAnsi(active, segment) {
+  let state = active;
+  for (const match of String(segment || '').matchAll(ANSI_SGR_RE)) {
+    const code = match[1];
+    if (code === '' || code === '0') {
+      state = '';
+    } else {
+      state += match[0];
+    }
+  }
+  return state;
+}
+
 /**
- * Word-wraps plain text cleanly to fit terminal width with uniform left indent.
+ * Word-wraps text cleanly to fit terminal width with uniform left indent.
+ * Measures visible width (ignoring ANSI escape codes) and preserves active ANSI SGR
+ * styles cleanly across wrapped line boundaries.
  */
 export function wrapLines(text, { width = DEFAULT_WIDTH, indent = '  ', firstIndent = null } = {}) {
   const raw = String(text || '').trim();
   if (!raw) return [];
   const lead = firstIndent !== null ? firstIndent : indent;
-  const maxContent = Math.max(28, width - indent.length);
+  const indentWidth = visibleLength(indent);
+  const leadWidth = visibleLength(lead);
+  const maxContent = Math.max(28, width - indentWidth);
   const words = raw.split(/\s+/);
   const lines = [];
   let current = '';
+  let currentVisible = 0;
+  let activeAnsi = '';
 
   for (const word of words) {
-    const limit = lines.length === 0 ? Math.max(28, width - lead.length) : maxContent;
+    const wordVisible = visibleLength(word);
+    const limit = lines.length === 0 ? Math.max(28, width - leadWidth) : maxContent;
     if (!current) {
-      current = word;
-    } else if (current.length + 1 + word.length <= limit) {
+      current = activeAnsi ? `${activeAnsi}${word}` : word;
+      currentVisible = wordVisible;
+      activeAnsi = updateActiveAnsi(activeAnsi, word);
+    } else if (currentVisible + 1 + wordVisible <= limit) {
       current += ` ${word}`;
+      currentVisible += 1 + wordVisible;
+      activeAnsi = updateActiveAnsi(activeAnsi, word);
     } else {
-      lines.push((lines.length === 0 ? lead : indent) + current);
-      current = word;
+      const prefix = lines.length === 0 ? lead : indent;
+      const suffix = activeAnsi ? '\x1b[0m' : '';
+      lines.push(prefix + current + suffix);
+      current = activeAnsi ? `${activeAnsi}${word}` : word;
+      currentVisible = wordVisible;
+      activeAnsi = updateActiveAnsi(activeAnsi, word);
     }
   }
   if (current) {
-    lines.push((lines.length === 0 ? lead : indent) + current);
+    const prefix = lines.length === 0 ? lead : indent;
+    lines.push(prefix + current);
   }
   return lines;
 }

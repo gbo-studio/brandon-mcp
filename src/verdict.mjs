@@ -16,6 +16,180 @@ import {
 const SEVERITY_RANK = { critical: 0, major: 1, minor: 2 };
 const STATUS_WORST_RANK = { fail: 0, weak: 1, pass: 2, na_still: 3 };
 
+/**
+ * Commercial, legal, and status impact framing attached to every deterministic
+ * Launch Gate failure (EAA / WCAG 2.1 AA, EU GDPR / TDDDG, Revenue, Trust/Status).
+ */
+export const GATE_IMPACT_MAP = {
+  hscroll: {
+    tag: '[BROKEN CASH REGISTER]',
+    category: 'revenue',
+    summary:
+      'Mobile horizontal overflow breaks CTA/checkout reach and bleeds paid & organic conversion immediately.',
+  },
+  exception: {
+    tag: '[BROKEN CASH REGISTER]',
+    category: 'runtime',
+    summary:
+      'Uncaught runtime JavaScript errors break interactive flows, forms, and checkout.',
+  },
+  blank: {
+    tag: '[BROKEN CASH REGISTER]',
+    category: 'runtime',
+    summary:
+      'Blank initial paint yields a 100% bounce rate before buyers ever see your offer.',
+  },
+  load: {
+    tag: '[BROKEN CASH REGISTER]',
+    category: 'runtime',
+    summary:
+      'Unreachable or timed-out page drops 100% of incoming traffic and kills campaign ROI.',
+  },
+  contrast: {
+    tag: '[EAA / WCAG 2.1 AA LIABILITY]',
+    category: 'eaa_wcag',
+    summary:
+      'Sub-AA contrast violates the European Accessibility Act (EAA / BFSG 2025) and WCAG 2.1 AA.',
+  },
+  alt: {
+    tag: '[EAA / WCAG 2.1 AA LIABILITY]',
+    category: 'eaa_wcag',
+    summary:
+      'Missing image alt attributes fail mandatory EAA / WCAG 2.1 AA screen-reader compliance.',
+  },
+  wordjoin: {
+    tag: '[EAA / WCAG 2.1 AA LIABILITY]',
+    category: 'eaa_wcag',
+    summary:
+      'Concatenated heading words break assistive technology comprehension under EAA / WCAG 2.1 AA.',
+  },
+  'reduced-motion': {
+    tag: '[EAA / WCAG 2.1 AA LIABILITY]',
+    category: 'eaa_wcag',
+    summary:
+      'Content hidden under prefers-reduced-motion violates WCAG 2.1 AA accessibility requirements.',
+  },
+  consent: {
+    tag: '[GDPR / TDDDG PRE-CONSENT LEAK]',
+    category: 'gdpr_tdddg',
+    summary:
+      'Third-party requests firing before user consent create immediate EU GDPR / TDDDG § 25 enforcement exposure.',
+  },
+  privacy: {
+    tag: '[EU LEGAL EXPOSURE]',
+    category: 'legal',
+    summary:
+      'Missing reachable privacy policy violates EU GDPR Art. 13 transparency obligations.',
+  },
+  imprint: {
+    tag: '[EU LEGAL EXPOSURE]',
+    category: 'legal',
+    summary:
+      'Missing reachable Impressum creates direct German DDG § 5 / Abmahnung liability.',
+  },
+  collision: {
+    tag: '[TRUST & CONVERSION LEAK]',
+    category: 'trust_status',
+    summary:
+      'Overlapping or clipped text screams broken engineering and erodes buyer trust on first paint.',
+  },
+  images: {
+    tag: '[TRUST & CONVERSION LEAK]',
+    category: 'trust_status',
+    summary:
+      'Broken images collapse brand credibility and signal an unmaintained product.',
+  },
+  reveal: {
+    tag: '[TRUST & CONVERSION LEAK]',
+    category: 'trust_status',
+    summary:
+      'Scroll-reveal blocks stuck invisible hide core value propositions and social proof from visitors.',
+  },
+  fonts: {
+    tag: '[STATUS PENALTY]',
+    category: 'trust_status',
+    summary:
+      'Silent font fallback degrades visual authority and exposes a broken production asset pipeline.',
+  },
+  unfinished: {
+    tag: '[CREDIBILITY KILLER]',
+    category: 'trust_status',
+    summary:
+      'Shipped Lorem ipsum, TODOs, leaked template placeholders, or dead href="#" links destroy buyer trust.',
+  },
+  'no-js': {
+    tag: '[SEO & RESILIENCE RISK]',
+    category: 'runtime',
+    summary:
+      'Invisible no-JS markup degrades crawler indexing and strict enterprise browser environments.',
+  },
+  404: {
+    tag: '[SEO & ROUTING LEAK]',
+    category: 'runtime',
+    summary:
+      'Soft-404 responses leak crawl budget and mask broken production links.',
+  },
+  robots: {
+    tag: '[SEO DISCOVERY RISK]',
+    category: 'runtime',
+    summary:
+      'Missing /robots.txt leaves search crawler directives undefined.',
+  },
+  sitemap: {
+    tag: '[SEO DISCOVERY RISK]',
+    category: 'runtime',
+    summary:
+      'Missing XML sitemap slows organic indexing of commercial landing pages.',
+  },
+  'og-image': {
+    tag: '[DISTRIBUTION PENALTY]',
+    category: 'trust_status',
+    summary:
+      'Missing or broken og:image makes every X, LinkedIn, Slack, and Hacker News share look amateur.',
+  },
+};
+
+const DEFAULT_GATE_IMPACT = {
+  tag: '[LAUNCH BLOCKER]',
+  category: 'runtime',
+  summary: 'Deterministic launch gate failed and blocks safe production shipping.',
+};
+
+const AI_SLOP_DEFECT_RE =
+  /\b(ai[- ]slop|slop|generic|template|emoji|gradient|glassmorphism|backdrop|pill[- ]badge|neon|glow|saas\s+template|stock\s+pastiche|fake\s+svg|inline\s+svg\s+ui)\b/i;
+
+export function getGateImpact(gateId) {
+  const key = canonicalGateId(gateId);
+  return GATE_IMPACT_MAP[key] || DEFAULT_GATE_IMPACT;
+}
+
+export function buildLiabilitySummary({ gatesFailed = [], blockers = [] } = {}) {
+  const counts = {
+    revenue: 0,
+    eaa_wcag: 0,
+    gdpr_tdddg: 0,
+    legal: 0,
+    trust_status: 0,
+    runtime: 0,
+  };
+  const tags = new Set();
+  const items = blockers.length > 0 ? blockers : gatesFailed;
+  for (const item of items) {
+    const cat = item?.liability_category || (item?.gate_id || item?.id ? getGateImpact(item.gate_id || item.id).category : 'trust_status');
+    if (cat in counts) counts[cat] += 1;
+    else counts.runtime += 1;
+    if (item?.impact_tag) tags.add(item.impact_tag);
+  }
+  return {
+    total_risks: items.length,
+    categories: counts,
+    tags: [...tags],
+    has_eaa_wcag_risk: counts.eaa_wcag > 0,
+    has_gdpr_risk: counts.gdpr_tdddg > 0 || counts.legal > 0,
+    has_revenue_risk: counts.revenue > 0,
+  };
+}
+
 const GATE_FIX_MAP = {
   collision:
     'Fix the overlapping, clipped or rule-crossing text at its root: give stacked values their own line boxes (no negative margins or absolute stacking over live text), let fixed-width cards grow or wrap (min-width: 0, overflow-wrap: anywhere, fluid widths), keep at least 2px clearance between text and borders, rules or guide lines, and never let a fixed or sticky header crop pinned stage content (offset the pinned stage by the header height, e.g. top: var(--nav-h) or padding-top: var(--nav-h), or hide the header while the stage is pinned).',
@@ -78,11 +252,15 @@ export function mapGateToFailure(gate) {
   const fix =
     GATE_FIX_MAP[id] ||
     `Inspect the failing "${id}" launch gate and fix the root cause in source code.`;
+  const impact = getGateImpact(id);
 
   return {
     id,
     scope,
     severity: 'critical',
+    impact_tag: impact.tag,
+    liability_category: impact.category,
+    impact_summary: impact.summary,
     screen,
     defect: message,
     fix,
@@ -149,6 +327,8 @@ export function buildCheckedGates(
         scope,
         label,
         status: 'fail',
+        impact_tag: failed.impact_tag,
+        liability_category: failed.liability_category,
         detail: failed.defect,
       });
       return;
@@ -286,6 +466,8 @@ export function buildCheckedGates(
         scope: g.scope,
         label: g.id,
         status: 'fail',
+        impact_tag: g.impact_tag,
+        liability_category: g.liability_category,
         detail: g.defect,
       });
     }
@@ -385,20 +567,30 @@ export function buildBlockers({
 
   const failedGateIds = new Set(gatesFailed.map((g) => canonicalGateId(g.id)));
 
-  const gateItems = gatesFailed.map((g) => ({
-    severity: 'critical',
-    source: 'gate',
-    gate_id: g.id,
-    screen: g.screen,
-    defect: g.defect,
-    fix: g.fix,
-  }));
+  const gateItems = gatesFailed.map((g) => {
+    const impact = getGateImpact(g.id);
+    return {
+      severity: 'critical',
+      source: 'gate',
+      gate_id: g.id,
+      impact_tag: g.impact_tag || impact.tag,
+      liability_category: g.liability_category || impact.category,
+      impact_summary: g.impact_summary || impact.summary,
+      screen: g.screen,
+      defect: g.defect,
+      fix: g.fix,
+    };
+  });
 
   const sortedBrand = [...brandViolations]
     .sort((a, b) => (SEVERITY_RANK[normalizeSeverity(a.severity)] ?? 1) - (SEVERITY_RANK[normalizeSeverity(b.severity)] ?? 1))
     .map((v) => ({
       severity: normalizeSeverity(v.severity, 'major'),
       source: 'brand_rule',
+      impact_tag: '[BRAND DRIFT / STATUS PENALTY]',
+      liability_category: 'trust_status',
+      impact_summary:
+        'Violating declared brand rules fractures visual authority and signals unreviewed AI output.',
       rule: v.rule,
       screen: v.screen || 'w1440-top.jpg',
       defect: v.observation,
@@ -413,14 +605,19 @@ export function buildBlockers({
       if (sevDiff !== 0) return sevDiff;
       return (a.rank ?? 99) - (b.rank ?? 99);
     })
-    .map((d) => ({
-      severity: normalizeSeverity(d.severity, 'major'),
-      source: 'visual',
-      pillar: d.pillar || null,
-      screen: d.screen || d.evidence_screen || 'w1440-top.jpg',
-      defect: d.defect,
-      fix: d.fix,
-    }))
+    .map((d) => {
+      const isSlop = AI_SLOP_DEFECT_RE.test(`${d.defect || ''} ${d.fix || ''}`);
+      return {
+        severity: normalizeSeverity(d.severity, 'major'),
+        source: 'visual',
+        impact_tag: isSlop ? '[AI-SLOP / STATUS PENALTY]' : '[CRAFT / TRUST PENALTY]',
+        liability_category: 'trust_status',
+        pillar: d.pillar || null,
+        screen: d.screen || d.evidence_screen || 'w1440-top.jpg',
+        defect: d.defect,
+        fix: d.fix,
+      };
+    })
     .filter((item) => !visualRestatesFailedGate(item, failedGateIds));
 
   const combined = [...gateItems, ...sortedBrand, ...sortedVisual];
@@ -795,6 +992,7 @@ export function buildAuditVerdict({
     brand_violations: brandViolations,
     blockers,
     advisory_notes: advisoryNotes,
+    liability_summary: buildLiabilitySummary({ gatesFailed, blockers }),
     anti_slop_2026: auditReport?.fingerprint?.antiSlop2026 ?? null,
     rules_applied: {
       active: Boolean(brandRules?.active),

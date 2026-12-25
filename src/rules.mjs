@@ -356,6 +356,19 @@ export function truncateRulesSmart(raw, maxChars = MAX_RULES_CHARS) {
   };
 }
 
+export const SUPPORTED_INIT_MODES = ['auto', 'policy', 'full'];
+
+export function normalizeInitMode(mode) {
+  if (mode === undefined || mode === null || String(mode).trim() === '') return 'auto';
+  const normalized = String(mode).trim().toLowerCase();
+  if (!SUPPORTED_INIT_MODES.includes(normalized)) {
+    throw new Error(
+      `Unsupported init mode "${mode}". Use one of: ${SUPPORTED_INIT_MODES.join(', ')}.`
+    );
+  }
+  return normalized;
+}
+
 /**
  * Scaffolds a starter `brandon.md` file in `dir`.
  * When `mode` is `'auto'` (default) and `DESIGN.md` already exists in `dir`,
@@ -370,6 +383,7 @@ export function initRules({
   mode = 'auto',
   workspaceRoot = null,
 } = {}) {
+  const resolvedMode = normalizeInitMode(mode);
   const targetDir = workspaceRoot
     ? resolveConfinedPath(String(dir || workspaceRoot), {
         rootDir: workspaceRoot,
@@ -400,7 +414,7 @@ export function initRules({
   } catch {
     hasDesignMd = false;
   }
-  const usePolicy = mode === 'policy' || (mode === 'auto' && hasDesignMd);
+  const usePolicy = resolvedMode === 'policy' || (resolvedMode === 'auto' && hasDesignMd);
   const template = usePolicy ? BRANDON_POLICY_TEMPLATE : BRANDON_RULES_TEMPLATE;
 
   atomicWriteFileSync(targetPath, template);

@@ -255,9 +255,116 @@ export async function callOpenRouterVision({
   }
 }
 
+const GENERIC_CSS_FONTS = new Set([
+  'sans-serif',
+  'serif',
+  'monospace',
+  'cursive',
+  'fantasy',
+  'system-ui',
+  'ui-sans-serif',
+  'ui-serif',
+  'ui-monospace',
+  '-apple-system',
+  'blinkmacsystemfont',
+  'emoji',
+  'math',
+  'fangsong',
+  'inherit',
+  'initial',
+  'unset',
+]);
+
+const GENERIC_FONT_RULE_STOPWORDS = new Set([
+  'display',
+  'sans',
+  'serif',
+  'mono',
+  'text',
+  'body',
+  'heading',
+  'font',
+  'fonts',
+  'type',
+  'typeface',
+  'light',
+  'regular',
+  'medium',
+  'bold',
+  'italic',
+  'variable',
+  'thin',
+  'black',
+  'title',
+  'brand',
+  'system',
+  'default',
+  'custom',
+  'primary',
+  'secondary',
+  'fallback',
+  'web',
+  'clean',
+  'modern',
+  'classic',
+  'caption',
+  'label',
+  'impact',
+  'ui',
+]);
+
+const BANS_GLASS_BLUR_RE =
+  /\b(glassmorphism|frosted[- ]?glass|backdrop[- ]?filter|backdrop[- ]?blur|glass\s*\/\s*blur|glass\s+(?:cards?|panels?|surfaces?|effects?|overlays?|blur|ui|nav(?:bar)?s?|headers?|modals?|bars?|backgrounds?|containers?)|blur(?:red)?\s+(?:glass|backdrop))\b/i;
+
+const BANS_PILL_BADGE_RE =
+  /\b(pill[- ]?badges?|badge[- ]?pills?|eyebrow[- ]?pills?|status[- ]?pills?|floating[- ]?pills?|decorative[- ]?pills?|generic[- ]?pills?|pill[- ]?shaped\s+(?:badges?|tags?|chips?|labels?)|pill\s+(?:chips?|tags?)|rounded[- ]?full\s+(?:badges?|pills?|tags?|chips?))\b/i;
+
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function collectActiveFonts(auditSummary, fp) {
+  const activeFonts = [];
+  const seenLower = new Set();
+  const pushFont = (raw) => {
+    const name = String(raw || '').replace(/^['"]|['"]$/g, '').trim();
+    if (!name) return;
+    const lower = name.toLowerCase();
+    if (seenLower.has(lower) || GENERIC_CSS_FONTS.has(lower)) return;
+    seenLower.add(lower);
+    activeFonts.push(name);
+  };
+  for (const f of auditSummary?.loadedFonts || []) pushFont(f);
+  for (const f of fp.fonts?.loaded || []) pushFont(f);
+  pushFont(fp.fonts?.h1);
+  pushFont(fp.fonts?.body);
+  for (const f of fp.fonts?.used || []) pushFont(f);
+  return activeFonts;
+}
+
+function matchesBannedFont(bannedSlice, fontName, { hasFontContext }) {
+  const candidates = [fontName];
+  const withoutVariable = fontName.replace(/\s+variable$/i, '').trim();
+  if (withoutVariable && withoutVariable.toLowerCase() !== fontName.toLowerCase()) {
+    candidates.push(withoutVariable);
+  }
+  for (const candidate of candidates) {
+    if (candidate.length < 3) continue;
+    const escaped = escapeRegExp(candidate);
+    const quotedRe = new RegExp(`(?:\`|["'])${escaped}(?:\`|["'])`, 'i');
+    if (quotedRe.test(bannedSlice)) return true;
+    if (!hasFontContext) continue;
+    if (GENERIC_FONT_RULE_STOPWORDS.has(candidate.toLowerCase())) continue;
+    const bareRe = new RegExp(`(?<![A-Za-z0-9-])${escaped}(?![A-Za-z0-9-])`, 'i');
+    if (bareRe.test(bannedSlice)) return true;
+  }
+  return false;
+}
+
 /**
- * Evaluates measurable brand rules deterministically during dry_run so tests and CI
- * pipelines can verify brandon.md enforcement at zero API cost.
+ * Evaluates measurable brand rules deterministically against Chrome DOM telemetry
+ * (banned fonts, banned hex colors, drop shadows, glass/backdrop blur, pill badges,
+ * gradient text, and placeholder leaks) at zero LLM cost.
  */
 export function checkDeterministicBrandRules(brandRules, auditSummary, primaryScreen) {
   if (!brandRules?.active || !brandRules?.content) return [];
@@ -265,8 +372,10 @@ export function checkDeterministicBrandRules(brandRules, auditSummary, primarySc
   const lines = brandRules.content.split(/\r?\n/);
   const fp = auditSummary?.fingerprint || {};
   const paletteUpper = (fp.palette || []).map((c) => String(c).toUpperCase());
+  const activeFonts = collectActiveFonts(auditSummary, fp);
   const gateIds = new Set((auditSummary?.gates || []).map((g) => g.id));
   let inExceptionsSection = false;
+  let inTypographySection = false;
 
   for (const rawLine of lines) {
     const line = rawLine.trim();
@@ -274,62 +383,104 @@ export function checkDeterministicBrandRules(brandRules, auditSummary, primarySc
     const headingMatch = line.match(/^#{2,6}\s+(.+)$/);
     if (headingMatch) {
       inExceptionsSection = /\b(exceptions?|sign-?offs?|allow(?:list|ed)?)\b/i.test(headingMatch[1]);
+      inTypographySection =
+        !inExceptionsSection && /\b(typography|fonts?|typefaces?)\b/i.test(headingMatch[1]);
       continue;
     }
     if (line.startsWith('#') || inExceptionsSection) continue;
     if (/^[-*]?\s*(?:\*\*)?(?:ALLOW|EXCEPTION)\b/i.test(line)) continue;
-    const isStrict = /\b(NEVER|MUST|FORBIDDEN)\b/i.test(line);
-    if (!isStrict) continue;
 
-    // Detect explicitly banned hex colors present in audit fingerprint palette.
-    // Only inspect the slice starting at NEVER/FORBIDDEN and stop before any positive MUST/ALLOW clause
-    // so lines like "MUST use #F7F8FA — NEVER use #0D0A1A" never flag the approved color.
-    const banMatch = line.match(/\b(NEVER|FORBIDDEN)\b/i);
-    if (banMatch) {
-      const afterBan = line.slice(banMatch.index);
-      const positiveClause = afterBan.search(/\b(MUST|ALLOW|APPROVED|INSTEAD\s+USE)\b/i);
-      const bannedSlice = positiveClause > 0 ? afterBan.slice(0, positiveClause) : afterBan;
-      const hexMatches = [...bannedSlice.matchAll(/#[0-9A-Fa-f]{6}\b/g)].map((m) => m[0].toUpperCase());
-      for (const hex of hexMatches) {
-        if (paletteUpper.includes(hex)) {
+    // Only inspect the prohibition slice starting at NEVER / FORBIDDEN / Do not / Don't
+    // and stop before any positive MUST / ALLOW / APPROVED / INSTEAD USE clause so lines like
+    // "MUST use #F7F8FA — NEVER use #0D0A1A" or "NEVER use Inter (MUST use Geist)" never flag approved tokens.
+    const banMatch = line.match(/\b(NEVER|FORBIDDEN|DO\s+NOT|DON['’]T)\b/i);
+    if (!banMatch) continue;
+
+    const afterBan = line.slice(banMatch.index);
+    const positiveClause = afterBan.search(/\b(?:MUST|ALLOW\s*:|APPROVED|INSTEAD\s+USE)\b/i);
+    const bannedSlice = positiveClause > 0 ? afterBan.slice(0, positiveClause) : afterBan;
+    const cleanRule = line.replace(/^[-*]\s*/, '');
+
+    // 1. Banned hex colors present in audit fingerprint palette
+    const hexMatches = [...bannedSlice.matchAll(/#[0-9A-Fa-f]{6}\b/g)].map((m) => m[0].toUpperCase());
+    for (const hex of hexMatches) {
+      if (paletteUpper.includes(hex)) {
+        violations.push({
+          severity: 'critical',
+          rule: cleanRule,
+          screen: primaryScreen,
+          observation: `Forbidden palette color ${hex} detected in page fingerprint (${paletteUpper.join(', ')}).`,
+          fix: `Replace ${hex} in your CSS tokens with an approved palette color from ${brandRules.filename}.`,
+        });
+      }
+    }
+
+    // 2. Banned fonts loaded or declared on rendered page elements
+    if (activeFonts.length > 0) {
+      const hasFontContext =
+        inTypographySection || /\b(fonts?|typefaces?|font-family|typography)\b/i.test(line);
+      for (const fontName of activeFonts) {
+        if (matchesBannedFont(bannedSlice, fontName, { hasFontContext })) {
           violations.push({
             severity: 'critical',
-            rule: line.replace(/^[-*]\s*/, ''),
+            rule: cleanRule,
             screen: primaryScreen,
-            observation: `Forbidden palette color ${hex} detected in page fingerprint (${paletteUpper.join(', ')}).`,
-            fix: `Replace ${hex} in your CSS tokens with an approved palette color from ${brandRules.filename}.`,
+            observation: `Forbidden font family "${fontName}" detected on the rendered page (active fonts: ${activeFonts.join(', ')}).`,
+            fix: `Remove "${fontName}" from @font-face / font-family declarations and use an approved typeface from ${brandRules.filename}.`,
           });
         }
       }
     }
 
-    // Detect forbidden heavy drop shadows when audit measured heavyShadowCount > 0
-    if (/\b(NEVER|FORBIDDEN)\b.*shadow/i.test(line) && Number(fp.heavyShadowCount || 0) > 0) {
+    // 3. Forbidden heavy drop shadows when audit measured heavyShadowCount > 0
+    if (/\bshadow/i.test(bannedSlice) && Number(fp.heavyShadowCount || 0) > 0) {
       violations.push({
         severity: 'critical',
-        rule: line.replace(/^[-*]\s*/, ''),
+        rule: cleanRule,
         screen: primaryScreen,
         observation: `Detected ${fp.heavyShadowCount} heavy drop shadow(s) on rendered elements.`,
         fix: 'Remove blurred box-shadow values and replace with flat hairline borders per your brand rules.',
       });
     }
 
-    // Detect forbidden gradient text when audit measured gradientTextCount > 0
-    if (/\b(NEVER|FORBIDDEN)\b.*gradient/i.test(line) && Number(fp.gradientTextCount || 0) > 0) {
+    // 4. Forbidden glassmorphism / backdrop-filter blur when audit measured backdropBlurCount > 0
+    if (BANS_GLASS_BLUR_RE.test(bannedSlice) && Number(fp.backdropBlurCount || 0) > 0) {
       violations.push({
         severity: 'critical',
-        rule: line.replace(/^[-*]\s*/, ''),
+        rule: cleanRule,
+        screen: primaryScreen,
+        observation: `Detected ${fp.backdropBlurCount} rendered element(s) using backdrop-filter blur / glassmorphism.`,
+        fix: `Remove backdrop-filter / -webkit-backdrop-filter blur styles and use solid or hairline surfaces per ${brandRules.filename}.`,
+      });
+    }
+
+    // 5. Forbidden generic pill badges when audit measured pillBadgeCount > 0
+    if (BANS_PILL_BADGE_RE.test(bannedSlice) && Number(fp.pillBadgeCount || 0) > 0) {
+      violations.push({
+        severity: 'critical',
+        rule: cleanRule,
+        screen: primaryScreen,
+        observation: `Detected ${fp.pillBadgeCount} pill badge element(s) on the rendered page.`,
+        fix: `Remove decorative pill/badge chrome (or replace with plain typographic labels) per ${brandRules.filename}.`,
+      });
+    }
+
+    // 6. Forbidden gradient text when audit measured gradientTextCount > 0
+    if (/\bgradient/i.test(bannedSlice) && Number(fp.gradientTextCount || 0) > 0) {
+      violations.push({
+        severity: 'critical',
+        rule: cleanRule,
         screen: primaryScreen,
         observation: `Detected ${fp.gradientTextCount} gradient-clipped text element(s).`,
         fix: 'Remove background-clip: text gradients and style headlines with solid brand ink tokens.',
       });
     }
 
-    // Detect placeholder/unfinished rule paired with unfinished launch gate
-    if (/\b(NEVER|FORBIDDEN)\b.*(lorem|placeholder|href="#")/i.test(line) && gateIds.has('unfinished')) {
+    // 7. Placeholder/unfinished rule paired with unfinished launch gate
+    if (/(lorem|placeholder|href="#")/i.test(bannedSlice) && gateIds.has('unfinished')) {
       violations.push({
         severity: 'critical',
-        rule: line.replace(/^[-*]\s*/, ''),
+        rule: cleanRule,
         screen: primaryScreen,
         observation: 'Placeholder copy or href="#" links were detected on the rendered page.',
         fix: 'Replace all placeholder text and href="#" links with real copy and working destinations.',
